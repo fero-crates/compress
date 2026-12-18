@@ -1,7 +1,8 @@
 // DEFLATE decoding (RFC 1951), pulling input from a reader as it needs it.
 
-use super::{CL_ORDER, DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA, WINDOW};
 use std::io::{self, Read};
+
+use super::{CL_ORDER, DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA, WINDOW};
 
 const FAST_BITS: u32 = 9;
 

@@ -1,45 +1,41 @@
 //! DEFLATE, zlib and gzip compression and decompression.
 //!
-//! This module covers what Go's `compress/flate`, `compress/zlib` and
-//! `compress/gzip` packages do, with the API of Rust's [flate2] crate. Three
-//! formats are supported, all built on the DEFLATE algorithm:
+//! Three formats are supported, all built on the DEFLATE algorithm:
 //!
 //! * raw DEFLATE ([RFC 1951]): [`crate::read::DeflateEncoder`],
 //!   [`crate::read::DeflateDecoder`] and the `write::` ones;
 //! * zlib ([RFC 1950]): DEFLATE with a 2-byte header and an Adler-32 checksum:
-//!   [`crate::read::ZlibEncoder`],
-//!   [`crate::read::ZlibDecoder`], ...;
+//!   [`crate::read::ZlibEncoder`], [`crate::read::ZlibDecoder`], ...;
 //! * gzip ([RFC 1952]): DEFLATE with a header (file name, comment, modification
 //!   time, ...) and a CRC-32 trailer: [`crate::read::GzEncoder`],
-//!   [`crate::read::GzDecoder`],
-//!   [`crate::read::MultiGzDecoder`], [`crate::GzBuilder`].
+//!   [`crate::read::GzDecoder`], [`crate::read::MultiGzDecoder`],
+//!   [`crate::GzBuilder`].
 //!
 //! Each encoder and decoder comes in two flavors:
 //!
-//! * [`crate::read`]: wraps a [`std::io::Read`] and is itself a
-//!   reader; reading from it gives the compressed (encoders) or decompressed
-//!   (decoders) form of what the inner reader gives;
-//! * [`crate::write`]: wraps a [`std::io::Write`] and is itself a
-//!   writer; what is written to it is compressed (encoders) or decompressed
-//!   (decoders) into the inner writer.
+//! * [`crate::read`]: wraps a [`std::io::Read`] and is itself a reader; reading
+//!   from it gives the compressed (encoders) or decompressed (decoders) form of
+//!   what the inner reader gives;
+//! * [`crate::write`]: wraps a [`std::io::Write`] and is itself a writer; what
+//!   is written to it is compressed (encoders) or decompressed (decoders) into
+//!   the inner writer.
 //!
-//! As in flate2, the types are also reachable per format
+//! The types are also reachable per format
 //! (`compress::gzip::read::GzDecoder`, `compress::zlib::write::ZlibEncoder`,
 //! ...), and the decoders that read and the encoders that write are
 //! re-exported at the top of this module.
 //!
-//! The implementation is fero's own (no zlib or miniz): the encoder is a
+//! The implementation is pure Fero (no external C libraries): the encoder is a
 //! hash-chain LZ77 (with lazy matching from level 4 up) followed by dynamic
 //! Huffman coding, giving compression ratios close to zlib's; the decoder
-//! handles every block type. The output is compatible with zlib, Python's
-//! `zlib`/`gzip` modules and the `gzip` command.
+//! handles every block type. The output is compatible with standard `zlib` and
+//! `gzip` tools.
 //!
-//! # Differences from flate2
+//! # Notes
 //!
 //! * The `write::` decoders keep everything written to them and decompress it
 //!   all at `finish`/`try_finish` (or `Drop`).
-//! * There are no `bufread::` types, no low-level `Compress`/`Decompress`, no
-//!   `GzHeader::mtime_as_datetime` and no zlib preset dictionaries.
+//! * Zlib preset dictionaries are not supported.
 //!
 //! # Examples
 //!
@@ -47,6 +43,7 @@
 //!
 //! ```
 //! use std::io::{Read, Write};
+//!
 //! use compress::{Compression, read::GzDecoder, write::GzEncoder};
 //!
 //! fn main() -> std::io::Result<()> {
@@ -67,6 +64,7 @@
 //!
 //! ```
 //! use std::{hex, io::Read};
+//!
 //! use compress::read::ZlibDecoder;
 //!
 //! let z = hex::decode("789cf348cdc9c9d75128cf2fca49510400205e048a").unwrap();
@@ -77,7 +75,6 @@
 //! assert_eq!(s, "Hello, world!");
 //! ```
 //!
-//! [flate2]: https://docs.rs/flate2
 //! [RFC 1950]: https://www.rfc-editor.org/rfc/rfc1950
 //! [RFC 1951]: https://www.rfc-editor.org/rfc/rfc1951
 //! [RFC 1952]: https://www.rfc-editor.org/rfc/rfc1952
@@ -108,12 +105,12 @@ pub(crate) const CL_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
-use deflate_enc::Deflater;
-use inflate::{Bits, Inflater};
-
 use std::io::{self, Read, Write};
+
 use adler32::Adler32;
 use crc32;
+use deflate_enc::Deflater;
+use inflate::{Bits, Inflater};
 
 /// When compressing data, the compression level can be specified by a value
 /// in this struct.
@@ -126,6 +123,7 @@ use crc32;
 ///
 /// ```
 /// use std::io::Write;
+///
 /// use compress::{Compression, write::ZlibEncoder};
 ///
 /// let data = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -422,6 +420,7 @@ impl<R: Read> EncR<R> {
 ///
 /// ```
 /// use std::{hex, io::Read};
+///
 /// use compress::read::GzDecoder;
 ///
 /// // The header: magic, method, flags (FNAME), mtime, XFL, OS, "hello.txt\0".
@@ -460,6 +459,7 @@ impl GzHeader {
     ///
     /// ```
     /// use std::io::{Read, Write};
+    ///
     /// use compress::{Compression, GzBuilder, read::GzDecoder};
     ///
     /// let mut e = GzBuilder::new()
@@ -486,6 +486,7 @@ impl GzHeader {
     ///
     /// ```
     /// use std::io::{Read, Write};
+    ///
     /// use compress::{Compression, GzBuilder, read::GzDecoder};
     ///
     /// let mut e = GzBuilder::new()
@@ -514,6 +515,7 @@ impl GzHeader {
     ///
     /// ```
     /// use std::io::{Read, Write};
+    ///
     /// use compress::{Compression, GzBuilder, read::GzDecoder};
     ///
     /// let mut e = GzBuilder::new()
@@ -544,6 +546,7 @@ impl GzHeader {
     ///
     /// ```
     /// use std::io::{Read, Write};
+    ///
     /// use compress::{Compression, GzBuilder, read::GzDecoder};
     ///
     /// let mut e = GzBuilder::new()
@@ -569,6 +572,7 @@ impl GzHeader {
     ///
     /// ```
     /// use std::io::{Read, Write};
+    ///
     /// use compress::{Compression, GzBuilder, read::GzDecoder};
     ///
     /// let mut e = GzBuilder::new()
@@ -805,6 +809,7 @@ impl<W: Write> DecW<W> {
 ///
 /// ```
 /// use std::io::{Read, Write};
+///
 /// use compress::{Compression, GzBuilder, read::GzDecoder};
 ///
 /// let mut e = GzBuilder::new()
@@ -837,6 +842,7 @@ impl GzBuilder {
     ///
     /// ```
     /// use std::io::Write;
+    ///
     /// use compress::{Compression, GzBuilder};
     ///
     /// let mut e = GzBuilder::new().write(Vec::new(), Compression::default());
@@ -856,6 +862,7 @@ impl GzBuilder {
     ///
     /// ```
     /// use std::io::Write;
+    ///
     /// use compress::{Compression, GzBuilder};
     ///
     /// let mut e = GzBuilder::new()
@@ -878,6 +885,7 @@ impl GzBuilder {
     ///
     /// ```
     /// use std::io::Write;
+    ///
     /// use compress::{Compression, GzBuilder};
     ///
     /// let mut e = GzBuilder::new()
@@ -901,6 +909,7 @@ impl GzBuilder {
     ///
     /// ```
     /// use std::io::Write;
+    ///
     /// use compress::{Compression, GzBuilder};
     ///
     /// let mut e = GzBuilder::new()
@@ -924,6 +933,7 @@ impl GzBuilder {
     ///
     /// ```
     /// use std::io::Write;
+    ///
     /// use compress::{Compression, GzBuilder};
     ///
     /// let mut e = GzBuilder::new()
@@ -946,6 +956,7 @@ impl GzBuilder {
     ///
     /// ```
     /// use std::io::Write;
+    ///
     /// use compress::{Compression, GzBuilder};
     ///
     /// let mut e = GzBuilder::new()
@@ -1015,6 +1026,7 @@ impl GzBuilder {
     ///
     /// ```
     /// use std::io::{Read, Write};
+    ///
     /// use compress::{Compression, GzBuilder, read::GzDecoder};
     ///
     /// let mut e = GzBuilder::new()
@@ -1048,6 +1060,7 @@ impl GzBuilder {
     ///
     /// ```
     /// use std::io::Read;
+    ///
     /// use compress::{Compression, GzBuilder, read::GzDecoder};
     ///
     /// let mut e = GzBuilder::new()
@@ -1088,10 +1101,11 @@ impl GzBuilder {
 ///
 /// ```
 /// use std::io::Read;
+///
 /// use compress::{
-///         Compression,
-///         read::{DeflateDecoder, DeflateEncoder},
-///     };
+///     Compression,
+///     read::{DeflateDecoder, DeflateEncoder},
+/// };
 ///
 /// let text = "a reader in, a reader out; a reader in, a reader out";
 /// let mut compressed = Vec::new();
@@ -1107,6 +1121,7 @@ impl GzBuilder {
 /// ```
 pub mod read {
     use std::io::{self, Read};
+
     use crate::{Compression, Dec, Enc, EncR, GZIP, GzBuilder, GzHeader, RAW, ZLIB};
 
     /// A DEFLATE encoder, or compressor.
@@ -1120,10 +1135,11 @@ pub mod read {
     ///
     /// ```
     /// use std::io::Read;
+    ///
     /// use compress::{
-    ///         Compression,
-    ///         read::{DeflateDecoder, DeflateEncoder},
-    ///     };
+    ///     Compression,
+    ///     read::{DeflateDecoder, DeflateEncoder},
+    /// };
     ///
     /// let mut e = DeflateEncoder::new(&b"Hello World"[..], Compression::fast());
     /// let mut compressed = Vec::new();
@@ -1150,10 +1166,11 @@ pub mod read {
     ///
     /// ```
     /// use std::io::Read;
+    ///
     /// use compress::{
-    ///         Compression,
-    ///         read::{ZlibDecoder, ZlibEncoder},
-    ///     };
+    ///     Compression,
+    ///     read::{ZlibDecoder, ZlibEncoder},
+    /// };
     ///
     /// let mut e = ZlibEncoder::new(&b"Hello World"[..], Compression::default());
     /// let mut z = Vec::new();
@@ -1182,10 +1199,11 @@ pub mod read {
     ///
     /// ```
     /// use std::io::Read;
+    ///
     /// use compress::{
-    ///         Compression,
-    ///         read::{GzDecoder, GzEncoder},
-    ///     };
+    ///     Compression,
+    ///     read::{GzDecoder, GzEncoder},
+    /// };
     ///
     /// let mut e = GzEncoder::new(&b"Hello World"[..], Compression::default());
     /// let mut gz = Vec::new();
@@ -1221,6 +1239,7 @@ pub mod read {
         ///
         /// ```
         /// use std::io::Read;
+        ///
         /// use compress::{Compression, read::DeflateEncoder};
         ///
         /// let mut e = DeflateEncoder::new(&b"abc"[..], Compression::none());
@@ -1267,6 +1286,7 @@ pub mod read {
         ///
         /// ```
         /// use std::io::Read;
+        ///
         /// use compress::{Compression, read::DeflateEncoder};
         ///
         /// let mut e = DeflateEncoder::new(&b"abc"[..], Compression::default());
@@ -1286,6 +1306,7 @@ pub mod read {
         ///
         /// ```
         /// use std::io::Read;
+        ///
         /// use compress::{Compression, read::DeflateEncoder};
         ///
         /// let mut e = DeflateEncoder::new(&b"Hello World"[..], Compression::default());
@@ -1315,6 +1336,7 @@ pub mod read {
         ///
         /// ```
         /// use std::io::Read;
+        ///
         /// use compress::{Compression, read::ZlibEncoder};
         ///
         /// let mut e = ZlibEncoder::new(&b"abc"[..], Compression::best());
@@ -1358,6 +1380,7 @@ pub mod read {
         ///
         /// ```
         /// use std::io::Read;
+        ///
         /// use compress::{Compression, read::ZlibEncoder};
         ///
         /// let mut e = ZlibEncoder::new(&b"Hello World"[..], Compression::default());
@@ -1388,6 +1411,7 @@ pub mod read {
         ///
         /// ```
         /// use std::io::Read;
+        ///
         /// use compress::{Compression, read::GzEncoder};
         ///
         /// let mut e = GzEncoder::new(&b"abc"[..], Compression::default());
@@ -1447,6 +1471,7 @@ pub mod read {
     ///
     /// ```
     /// use std::io::Read;
+    ///
     /// use compress::read::DeflateDecoder;
     ///
     /// // Python: zlib.compressobj(9, zlib.DEFLATED, -15) on b"Hello, world!"
@@ -1469,6 +1494,7 @@ pub mod read {
     ///
     /// ```
     /// use std::io::{Read, Write};
+    ///
     /// use compress::{Compression, read::ZlibDecoder, write::ZlibEncoder};
     ///
     /// let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
@@ -1516,6 +1542,7 @@ pub mod read {
     ///
     /// ```
     /// use std::io::{Read, Write};
+    ///
     /// use compress::{Compression, read::MultiGzDecoder, write::GzEncoder};
     ///
     /// let mut both = Vec::new();
@@ -1694,6 +1721,7 @@ pub mod read {
 /// Encoders and decoders that write their output to a writer.
 pub mod write {
     use std::io::{self, Write};
+
     use crate::{Compression, DecW, Enc, EncW, GZIP, GzBuilder, RAW, ZLIB};
 
     /// A DEFLATE encoder, or compressor: it compresses the bytes written
@@ -1708,6 +1736,7 @@ pub mod write {
     ///
     /// ```
     /// use std::io::{Read, Write};
+    ///
     /// use compress::{Compression, read::DeflateDecoder, write::DeflateEncoder};
     ///
     /// let mut e = DeflateEncoder::new(Vec::new(), Compression::default());
@@ -1737,6 +1766,7 @@ pub mod write {
     ///
     /// ```
     /// use std::io::Write;
+    ///
     /// use compress::{Compression, write::ZlibEncoder};
     ///
     /// let mut e = ZlibEncoder::new(Vec::new(), Compression::best());
@@ -1762,6 +1792,7 @@ pub mod write {
     ///
     /// ```
     /// use std::io::Write;
+    ///
     /// use compress::{Compression, write::GzEncoder};
     ///
     /// let mut e = GzEncoder::new(Vec::new(), Compression::default());
@@ -2003,6 +2034,7 @@ pub mod write {
     ///
     /// ```
     /// use std::io::Write;
+    ///
     /// use compress::write::DeflateDecoder;
     ///
     /// // Python: zlib.compressobj(9, zlib.DEFLATED, -15) on b"Hello, world!"
@@ -2025,6 +2057,7 @@ pub mod write {
     ///
     /// ```
     /// use std::{hex, io::Write};
+    ///
     /// use compress::write::ZlibDecoder;
     ///
     /// // Python: zlib.compress(b"Hello, world!")
@@ -2047,10 +2080,11 @@ pub mod write {
     ///
     /// ```
     /// use std::io::Write;
+    ///
     /// use compress::{
-    ///         Compression,
-    ///         write::{GzDecoder, GzEncoder},
-    ///     };
+    ///     Compression,
+    ///     write::{GzDecoder, GzEncoder},
+    /// };
     ///
     /// let mut e = GzEncoder::new(Vec::new(), Compression::default());
     /// e.write_all(b"round trip").unwrap();
