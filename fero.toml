@@ -1,0 +1,13 @@
+[package]
+name = "compress"
+version = "0.1.0"
+description = "DEFLATE, zlib, and gzip compression and decompression streams"
+license = "MIT"
+repository = "https://github.com/fero-crates/compress"
+authors = ["Fero Contributors"]
+categories = ["compression"]
+keywords = ["deflate", "zlib", "gzip", "compression"]
+
+[dependencies]
+crc32 = "0.1.0"
+adler32 = "0.1.0"
