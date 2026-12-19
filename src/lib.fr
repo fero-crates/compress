@@ -63,11 +63,14 @@
 //! Decoding a zlib stream containing `"Hello, world!"`:
 //!
 //! ```
-//! use std::{hex, io::Read};
+//! use std::io::Read;
 //!
 //! use compress::read::ZlibDecoder;
 //!
-//! let z = hex::decode("789cf348cdc9c9d75128cf2fca49510400205e048a").unwrap();
+//! let z: [u8; 21] = [
+//!     0x78, 0x9c, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0xd7, 0x51, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0x51,
+//!     0x04, 0x00, 0x20, 0x5e, 0x04, 0x8a,
+//! ];
 //! let mut s = String::new();
 //! ZlibDecoder::new(z.as_slice())
 //!     .read_to_string(&mut s)
@@ -418,14 +421,20 @@ impl<R: Read> EncR<R> {
 /// Reading the header of a gzip member for `"hello.txt"` (mtime `1700000000`):
 ///
 /// ```
-/// use std::{hex, io::Read};
+/// use std::io::Read;
 ///
 /// use compress::read::GzDecoder;
 ///
 /// // The header: magic, method, flags (FNAME), mtime, XFL, OS, "hello.txt\0".
-/// let mut gz = hex::decode("1f8b080800f1536502ff68656c6c6f2e74787400").unwrap();
+/// let mut gz = Vec::from([
+///     0x1f, 0x8b, 0x08, 0x08, 0x00, 0xf1, 0x53, 0x65, 0x02, 0xff, 0x68, 0x65, 0x6c, 0x6c, 0x6f,
+///     0x2e, 0x74, 0x78, 0x74, 0x00,
+/// ]);
 /// // The DEFLATE data, then the CRC-32 and the length.
-/// let body = hex::decode("f348cdc9c9d75128cf2fca49510400e6c6e6eb0d000000").unwrap();
+/// let body: [u8; 23] = [
+///     0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0xd7, 0x51, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0x51, 0x04, 0x00,
+///     0xe6, 0xc6, 0xe6, 0xeb, 0x0d, 0x00, 0x00, 0x00,
+/// ];
 /// gz.extend_from_slice(body.as_slice());
 ///
 /// let mut d = GzDecoder::new(gz.as_slice());
@@ -2055,12 +2064,14 @@ pub mod write {
     /// # Examples
     ///
     /// ```
-    /// use std::{hex, io::Write};
+    /// use std::io::Write;
     ///
     /// use compress::write::ZlibDecoder;
     ///
-    /// // Python: zlib.compress(b"Hello, world!")
-    /// let z = hex::decode("789cf348cdc9c9d75128cf2fca49510400205e048a").unwrap();
+    /// let z: [u8; 21] = [
+    ///     0x78, 0x9c, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0xd7, 0x51, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0x51,
+    ///     0x04, 0x00, 0x20, 0x5e, 0x04, 0x8a,
+    /// ];
     /// let mut d = ZlibDecoder::new(Vec::new());
     /// d.write_all(z.as_slice()).unwrap();
     /// assert_eq!(d.finish().unwrap(), b"Hello, world!");

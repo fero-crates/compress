@@ -8,8 +8,70 @@ use super::{CL_ORDER, DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA, WINDOW};
 const MIN_MATCH: usize = 3;
 const MAX_MATCH: usize = 258;
 const HASH_BITS: u32 = 15;
+const HASH_SIZE: usize = 1 << HASH_BITS;
+const WINDOW_MASK: usize = WINDOW - 1;
 // Symbols in a block before it is written.
-const BLOCK_SYMS: usize = 16384;
+const BLOCK_SYMS: usize = 32768;
+
+// O(1) length -> length-code index (0..28) for len in 3..=258.
+const LEN_CODE: [u8; 259] = [
+    0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13,
+    14, 14, 14, 14, 15, 15, 15, 15, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 17, 17, 17,
+    18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20,
+    20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21,
+    22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 25,
+    25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+    26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+    26, 26, 26, 26, 26, 26, 26, 26, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 28,
+];
+
+// O(1) distance -> distance-code index (0..29) for d in 1..=32768.
+// For d <= 256: DIST_CODE_LO[d - 1]; for d > 256: DIST_CODE_HI[(d - 1) >> 7].
+const DIST_CODE_LO: [u8; 256] = [
+    0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11,
+    11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13,
+    13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15,
+];
+
+const DIST_CODE_HI: [u8; 256] = [
+    0, 0, 16, 17, 18, 18, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22,
+    23, 23, 23, 23, 23, 23, 23, 23, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 26, 26, 26, 26, 26, 26, 26, 26,
+    26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+    29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+    29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+];
+
+#[inline(always)]
+fn len_code(len: usize) -> usize {
+    LEN_CODE[len] as usize
+}
+
+#[inline(always)]
+fn dist_code(d: usize) -> usize {
+    let dm = d - 1;
+    if dm < 256 {
+        DIST_CODE_LO[dm] as usize
+    } else {
+        DIST_CODE_HI[dm >> 7] as usize
+    }
+}
 
 /// Appends bits least significant first.
 pub(crate) struct BitWriter {
@@ -27,9 +89,26 @@ impl BitWriter {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn put(&mut self, v: u32, bits: u32) {
         self.acc |= (v as u64) << self.n;
         self.n += bits;
+        if self.n >= 32 {
+            let cur = self.out.len();
+            if cur + 4 > self.out.capacity() {
+                self.out.reserve(4096);
+            }
+            unsafe {
+                *(self.out.as_mut_ptr().add(cur) as *mut u32) = self.acc as u32;
+                self.out.set_len(cur + 4);
+            }
+            self.acc >>= 32;
+            self.n -= 32;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn flush_bytes(&mut self) {
         while self.n >= 8 {
             self.out.push(self.acc as u8);
             self.acc >>= 8;
@@ -38,6 +117,7 @@ impl BitWriter {
     }
 
     pub(crate) fn align(&mut self) {
+        self.flush_bytes();
         if self.n > 0 {
             self.out.push(self.acc as u8);
             self.acc = 0;
@@ -46,13 +126,13 @@ impl BitWriter {
     }
 }
 
-// Code lengths (at most max) for the frequencies, as miniz does: Huffman
-// lengths, then the overlong ones cut down and the code made complete.
+// Code lengths (at most max) for the frequencies: Huffman lengths, then
+// overlong ones cut down and the code made complete.
 fn code_lengths(freq: &[u32], max: u32) -> Vec<u8> {
     let n = freq.len();
     let mut lens: Vec<u8> = Vec::new();
     lens.resize(n, 0);
-    let mut syms: Vec<usize> = Vec::new();
+    let mut syms: Vec<usize> = Vec::with_capacity(n);
     for i in 0..n {
         if freq[i] > 0 {
             syms.push(i);
@@ -68,8 +148,8 @@ fn code_lengths(freq: &[u32], max: u32) -> Vec<u8> {
     // Huffman tree by repeatedly joining the two lightest nodes.
     syms.sort_by(|a, b| freq[*a].cmp(&freq[*b]).then(a.cmp(b)));
     let m = syms.len();
-    let mut weight: Vec<u64> = Vec::new();
-    let mut parent: Vec<usize> = Vec::new();
+    let mut weight: Vec<u64> = Vec::with_capacity(2 * m);
+    let mut parent: Vec<usize> = Vec::with_capacity(2 * m);
     for s in syms.iter() {
         weight.push(freq[*s] as u64);
         parent.push(0);
@@ -183,45 +263,14 @@ fn codes(lens: &[u8]) -> Vec<u16> {
     out
 }
 
-fn len_code(len: usize) -> usize {
-    let mut i = 28;
-    while LEN_BASE[i] as usize > len {
-        i -= 1;
-    }
-    i
-}
-
-fn dist_code(d: usize) -> usize {
-    let mut i = 29;
-    while DIST_BASE[i] as usize > d {
-        i -= 1;
-    }
-    i
-}
-
-// How many bytes at a and b agree, up to max: 8 at a time, the first
-// difference the lowest set byte of the words' xor (the targets are little
-// endian and read unaligned words).
 #[inline(always)]
-fn match_len(d: &[u8], a: usize, b: usize, max0: usize) -> usize {
-    let n = d.len();
-    let hi = if a > b { a } else { b };
-    let max = if hi + max0 > n { n - hi } else { max0 };
-    let p = d.as_ptr();
-    let mut l = 0;
-    unsafe {
-        while l + 8 <= max {
-            let x = *(p.add(a + l) as *const u64) ^ *(p.add(b + l) as *const u64);
-            if x != 0 {
-                return l + (x.trailing_zeros() / 8) as usize;
-            }
-            l += 8;
-        }
-        while l < max && *p.add(a + l) == *p.add(b + l) {
-            l += 1;
-        }
-    }
-    l
+unsafe fn hash3_ptr(dp: *const u8, i: usize, dlen: usize) -> usize {
+    let v = if i + 4 <= dlen {
+        *(dp.add(i) as *const u32) & 0x00ff_ffff
+    } else {
+        (*dp.add(i) as u32) | ((*dp.add(i + 1) as u32) << 8) | ((*dp.add(i + 2) as u32) << 16)
+    };
+    (v.wrapping_mul(0x1e35a7bd) >> (32 - HASH_BITS)) as usize
 }
 
 /// A streaming DEFLATE encoder.
@@ -231,8 +280,10 @@ pub(crate) struct Deflater {
     data: Vec<u8>,
     base: usize,
     pos: usize,
-    head: Vec<i64>,
-    prev: Vec<i64>,
+    // 1-based positions relative to `hash_origin` (0 = empty).
+    head: Vec<u32>,
+    prev: Vec<u32>,
+    hash_origin: usize,
     // The symbols of the current block: literal (< 256), or length (>= 256:
     // 256 + len) with a distance.
     syms: Vec<u16>,
@@ -240,32 +291,43 @@ pub(crate) struct Deflater {
     block_start: usize,
     pub(crate) w: BitWriter,
     max_chain: usize,
-    lazy: bool,
+    max_lazy: usize,
+    good_len: usize,
+    nice_len: usize,
+    max_insert: usize,
     pub(crate) total_in: u64,
     ended: bool,
 }
 
 impl Deflater {
     pub(crate) fn new(level: u32) -> Deflater {
-        let lv = if level > 9 { 9 } else { level };
-        let chains = [0usize, 4, 8, 16, 24, 32, 64, 128, 512, 4096];
+        let lv = if level > 9 { 9 } else { level } as usize;
+        let chains = [0usize, 4, 8, 16, 16, 32, 64, 128, 512, 4096];
+        let lazies = [0usize, 0, 0, 0, 4, 16, 16, 32, 128, 258];
+        let goods = [0usize, 4, 4, 4, 4, 8, 8, 8, 32, 32];
+        let nices = [0usize, 8, 16, 32, 32, 64, 128, 128, 258, 258];
+        let inserts = [0usize, 4, 8, 16, 16, 24, 32, 64, 258, 258];
         let mut head = Vec::new();
-        head.resize(1 << HASH_BITS, -1);
+        head.resize(HASH_SIZE, 0);
         let mut prev = Vec::new();
-        prev.resize(WINDOW, -1);
+        prev.resize(WINDOW, 0);
         Deflater {
-            level: lv,
+            level: lv as u32,
             data: Vec::new(),
             base: 0,
             pos: 0,
             head,
             prev,
-            syms: Vec::new(),
-            dists: Vec::new(),
+            hash_origin: 0,
+            syms: Vec::with_capacity(BLOCK_SYMS),
+            dists: Vec::with_capacity(BLOCK_SYMS),
             block_start: 0,
             w: BitWriter::new(),
-            max_chain: chains[lv as usize],
-            lazy: lv >= 4,
+            max_chain: chains[lv],
+            max_lazy: lazies[lv],
+            good_len: goods[lv],
+            nice_len: nices[lv],
+            max_insert: inserts[lv],
             total_in: 0,
             ended: false,
         }
@@ -276,73 +338,113 @@ impl Deflater {
         self.total_in += b.len() as u64;
     }
 
+    #[inline(always)]
     fn at(&self, p: usize) -> u8 {
         self.data[p - self.base]
     }
 
+    #[inline(always)]
     fn end(&self) -> usize {
         self.base + self.data.len()
     }
 
-    fn hash(&self, p: usize) -> usize {
-        let i = p - self.base;
-        let h =
-            (self.data[i] as u32) << 10 ^ (self.data[i + 1] as u32) << 5 ^ self.data[i + 2] as u32;
-        (h.wrapping_mul(2654435761) >> (32 - HASH_BITS)) as usize
-    }
-
+    #[inline(always)]
     fn insert(&mut self, p: usize) {
-        if p + MIN_MATCH > self.end() {
+        let dlen = self.data.len();
+        let i = p - self.base;
+        if i + MIN_MATCH > dlen {
             return;
         }
-        let h = self.hash(p);
-        self.prev[p & (WINDOW - 1)] = self.head[h];
-        self.head[h] = p as i64;
+        unsafe {
+            let h = hash3_ptr(self.data.as_ptr(), i, dlen);
+            let hp = self.head.as_mut_ptr().add(h);
+            let old = *hp;
+            *self.prev.as_mut_ptr().add(p & WINDOW_MASK) = old;
+            *hp = (p - self.hash_origin + 1) as u32;
+        }
     }
 
     // The longest match for p (length, distance), length 0 for none.
-    fn longest(&self, p: usize, limit: usize) -> (usize, usize) {
+    #[inline]
+    fn longest(&self, p: usize, limit: usize, prev_len: usize) -> (usize, usize) {
         if p + MIN_MATCH > limit {
             return (0, 0);
         }
-        let h = self.hash(p);
-        let mut cand = self.head[h];
+        let dlen = self.data.len();
+        let base = self.base;
+        let pi = p - base;
+        let dp = self.data.as_ptr();
+        let h = unsafe { hash3_ptr(dp, pi, dlen) };
+        let mut cand_rel = unsafe { *self.head.as_ptr().add(h) };
+        if cand_rel == 0 {
+            return (0, 0);
+        }
         let maxlen = if limit - p < MAX_MATCH {
             limit - p
         } else {
             MAX_MATCH
         };
-        let mut best = 0;
-        let mut bestd = 0;
+        let nice = if self.nice_len < maxlen {
+            self.nice_len
+        } else {
+            maxlen
+        };
         let mut chain = self.max_chain;
-        let d0 = self.data.as_slice();
-        let prev = self.prev.as_slice();
-        let base = self.base;
-        let pi = p - base;
-        while cand >= 0 && chain > 0 {
-            let c = cand as usize;
-            if c >= p || p - c > WINDOW - 1 || c < base {
-                break;
+        if prev_len >= self.good_len {
+            chain = chain >> 2;
+            if chain == 0 {
+                chain = 1;
             }
-            let ci = c - base;
-            if d0[ci + best] == d0[pi + best] {
-                let l = match_len(d0, ci, pi, maxlen);
-                if l > best {
-                    best = l;
-                    bestd = p - c;
-                    if l == maxlen {
-                        break;
+        }
+        let mut best = if prev_len >= MIN_MATCH { prev_len } else { 2 };
+        let mut bestd = 0usize;
+        let prev_p = self.prev.as_ptr();
+        let origin = self.hash_origin;
+        let min_pos = if p > WINDOW - 1 { p - (WINDOW - 1) } else { 0 };
+        let min_pos = if min_pos < base { base } else { min_pos };
+        unsafe {
+            let p_first2 = *(dp.add(pi) as *const u16);
+            let mut p_end = *dp.add(pi + best);
+            let mut p_end_prev = *dp.add(pi + best - 1);
+            while cand_rel != 0 && chain > 0 {
+                let c = origin + (cand_rel as usize - 1);
+                if c >= p || c < min_pos {
+                    break;
+                }
+                let ci = c - base;
+                if *dp.add(ci + best) == p_end
+                    && *dp.add(ci + best - 1) == p_end_prev
+                    && *(dp.add(ci) as *const u16) == p_first2
+                {
+                    let mut l = 2usize;
+                    while l + 8 <= maxlen {
+                        let x = *(dp.add(ci + l) as *const u64) ^ *(dp.add(pi + l) as *const u64);
+                        if x != 0 {
+                            l += (x.trailing_zeros() >> 3) as usize;
+                            break;
+                        }
+                        l += 8;
+                    }
+                    if l + 8 > maxlen {
+                        while l < maxlen && *dp.add(ci + l) == *dp.add(pi + l) {
+                            l += 1;
+                        }
+                    }
+                    if l > best {
+                        best = l;
+                        bestd = p - c;
+                        if best >= nice {
+                            break;
+                        }
+                        p_end = *dp.add(pi + best);
+                        p_end_prev = *dp.add(pi + best - 1);
                     }
                 }
+                cand_rel = *prev_p.add(c & WINDOW_MASK);
+                chain -= 1;
             }
-            cand = prev[c & (WINDOW - 1)];
-            chain -= 1;
         }
-        if best >= MIN_MATCH {
-            (best, bestd)
-        } else {
-            (0, 0)
-        }
+        if bestd != 0 { (best, bestd) } else { (0, 0) }
     }
 
     /// Compresses the input up to where matches can be found (all of it
@@ -382,11 +484,12 @@ impl Deflater {
             self.trim();
             return;
         }
+        let max_lazy = self.max_lazy;
         while self.pos < stop {
-            let (mut len, mut dist) = self.longest(self.pos, limit);
-            if self.lazy && len >= MIN_MATCH && len < 32 && self.pos + 1 < stop {
+            let (mut len, mut dist) = self.longest(self.pos, limit, 0);
+            if max_lazy > 0 && len >= MIN_MATCH && len < max_lazy && self.pos + 1 < stop {
                 self.insert(self.pos);
-                let (l2, d2) = self.longest(self.pos + 1, limit);
+                let (l2, d2) = self.longest(self.pos + 1, limit, len);
                 if l2 > len {
                     // A literal now, the longer match next.
                     let b = self.at(self.pos);
@@ -411,11 +514,13 @@ impl Deflater {
         }
         if fin {
             self.block(true);
+            self.w.flush_bytes();
             self.ended = true;
         }
         self.trim();
     }
 
+    #[inline(always)]
     fn lit(&mut self, b: u8) {
         self.syms.push(b as u16);
         self.dists.push(0);
@@ -425,23 +530,36 @@ impl Deflater {
     }
 
     // A match at pos (pos not hashed yet).
+    #[inline]
     fn emit_match(&mut self, len: usize, dist: usize) {
         let p = self.pos;
-        for i in 0..len {
-            self.insert(p + i);
+        if len <= self.max_insert {
+            let mut i = 0;
+            while i < len {
+                self.insert(p + i);
+                i += 1;
+            }
+        } else {
+            self.insert(p);
         }
         self.push_match(len, dist);
     }
 
     // A match at pos (pos already hashed).
+    #[inline]
     fn emit_match_inserted(&mut self, len: usize, dist: usize) {
         let p = self.pos;
-        for i in 1..len {
-            self.insert(p + i);
+        if len <= self.max_insert {
+            let mut i = 1;
+            while i < len {
+                self.insert(p + i);
+                i += 1;
+            }
         }
         self.push_match(len, dist);
     }
 
+    #[inline(always)]
     fn push_match(&mut self, len: usize, dist: usize) {
         self.syms.push((256 + len) as u16);
         self.dists.push(dist as u16);
@@ -468,6 +586,18 @@ impl Deflater {
             self.data.drain(0..cut);
             self.base = keep;
         }
+        // Keep 1-based u32 hash positions well below u32::MAX for >2 GiB
+        // streams.
+        if self.pos - self.hash_origin > 0x7000_0000 {
+            let shift = (self.base - self.hash_origin) as u32;
+            for h in self.head.iter_mut() {
+                *h = if *h > shift { *h - shift } else { 0 };
+            }
+            for p in self.prev.iter_mut() {
+                *p = if *p > shift { *p - shift } else { 0 };
+            }
+            self.hash_origin = self.base;
+        }
     }
 
     fn stored(&mut self, from: usize, n: usize, last: bool) {
@@ -476,6 +606,7 @@ impl Deflater {
         self.w.align();
         self.w.put(n as u32, 16);
         self.w.put((!(n as u32)) & 0xffff, 16);
+        self.w.flush_bytes();
         let s = from - self.base;
         self.w.out.extend_from_slice(&self.data[s..s + n]);
     }
@@ -489,22 +620,28 @@ impl Deflater {
         self.w.align();
         self.w.put(0, 16);
         self.w.put(0xffff, 16);
+        self.w.flush_bytes();
     }
 
     // Writes the symbols since block_start as one block.
     fn block(&mut self, last: bool) {
         let mut lf = [0u32; 286];
         let mut df = [0u32; 30];
+        let nsyms = self.syms.len();
+        let sp = self.syms.as_ptr();
+        let dp = self.dists.as_ptr();
         let mut i = 0;
-        while i < self.syms.len() {
-            let s = self.syms[i] as usize;
-            if s < 256 {
-                lf[s] += 1;
-            } else {
-                lf[257 + len_code(s - 256)] += 1;
-                df[dist_code(self.dists[i] as usize)] += 1;
+        unsafe {
+            while i < nsyms {
+                let s = *sp.add(i) as usize;
+                if s < 256 {
+                    lf[s] += 1;
+                } else {
+                    lf[257 + len_code(s - 256)] += 1;
+                    df[dist_code(*dp.add(i) as usize)] += 1;
+                }
+                i += 1;
             }
-            i += 1;
         }
         lf[256] = 1;
         let ll = code_lengths(&lf, 15);
@@ -522,10 +659,10 @@ impl Deflater {
             ndist -= 1;
         }
         // The code lengths, run-length coded.
-        let mut all: Vec<u8> = Vec::new();
+        let mut all: Vec<u8> = Vec::with_capacity(nlit + ndist);
         all.extend_from_slice(&ll[0..nlit]);
         all.extend_from_slice(&dl[0..ndist]);
-        let mut rle: Vec<(u8, u8)> = Vec::new();
+        let mut rle: Vec<(u8, u8)> = Vec::with_capacity(nlit + ndist);
         let mut cf = [0u32; 19];
         i = 0;
         while i < all.len() {
@@ -613,6 +750,7 @@ impl Deflater {
                 from += n;
             }
         } else {
+            self.w.out.reserve(((dyn_bits / 8) as usize) + 64);
             self.w.put(if last { 1 } else { 0 }, 1);
             self.w.put(2, 2);
             self.w.put((nlit - 257) as u32, 5);
@@ -634,26 +772,42 @@ impl Deflater {
                     self.w.put(*e as u32, 7);
                 }
             }
+            let lcp = lcodes.as_ptr();
+            let llp = ll.as_ptr();
+            let dcp = dcodes.as_ptr();
+            let dlp = dl.as_ptr();
             i = 0;
-            while i < self.syms.len() {
-                let s = self.syms[i] as usize;
-                if s < 256 {
-                    self.w.put(lcodes[s] as u32, ll[s] as u32);
-                } else {
-                    let len = s - 256;
-                    let lc = len_code(len);
-                    self.w.put(lcodes[257 + lc] as u32, ll[257 + lc] as u32);
-                    self.w
-                        .put((len - LEN_BASE[lc] as usize) as u32, LEN_EXTRA[lc] as u32);
-                    let d = self.dists[i] as usize;
-                    let dc = dist_code(d);
-                    self.w.put(dcodes[dc] as u32, dl[dc] as u32);
-                    self.w
-                        .put((d - DIST_BASE[dc] as usize) as u32, DIST_EXTRA[dc] as u32);
+            unsafe {
+                while i < nsyms {
+                    let s = *sp.add(i) as usize;
+                    if s < 256 {
+                        self.w.put(*lcp.add(s) as u32, *llp.add(s) as u32);
+                    } else {
+                        let len = s - 256;
+                        let lc = len_code(len);
+                        self.w
+                            .put(*lcp.add(257 + lc) as u32, *llp.add(257 + lc) as u32);
+                        let le = LEN_EXTRA[lc] as u32;
+                        if le > 0 {
+                            self.w.put((len - LEN_BASE[lc] as usize) as u32, le);
+                        }
+                        let d = *dp.add(i) as usize;
+                        let dc = dist_code(d);
+                        self.w.put(*dcp.add(dc) as u32, *dlp.add(dc) as u32);
+                        let de = DIST_EXTRA[dc] as u32;
+                        if de > 0 {
+                            self.w.put((d - DIST_BASE[dc] as usize) as u32, de);
+                        }
+                    }
+                    i += 1;
                 }
-                i += 1;
             }
             self.w.put(lcodes[256] as u32, ll[256] as u32);
+            if last {
+                self.w.align();
+            } else {
+                self.w.flush_bytes();
+            }
         }
         self.syms.clear();
         self.dists.clear();
@@ -665,6 +819,7 @@ impl Deflater {
 
     /// Takes the output written so far.
     pub(crate) fn take(&mut self) -> Vec<u8> {
+        self.w.flush_bytes();
         let mut v = Vec::new();
         std::mem::swap(&mut v, &mut self.w.out);
         v

@@ -4,7 +4,9 @@ use std::io::{self, Read};
 
 use super::{CL_ORDER, DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA, WINDOW};
 
-const FAST_BITS: u32 = 9;
+const FAST_BITS: u32 = 10;
+const FAST_MASK: u64 = (1u64 << FAST_BITS) - 1;
+const WINDOW_MASK: usize = WINDOW - 1;
 
 fn corrupt(msg: &str) -> io::Error {
     io::Error::new(
@@ -154,7 +156,19 @@ impl<R: Read> Bits<R> {
 
     // At least n bits (up to 57) in the bit buffer if the input has them;
     // returns how many there are.
+    #[inline]
     fn want(&mut self, n: u32) -> io::Result<u32> {
+        if self.nbits >= n {
+            return Ok(self.nbits);
+        }
+        while self.nbits <= 32 && self.pos + 4 <= self.len && self.nbits < n {
+            unsafe {
+                self.bitbuf |=
+                    (*(self.buf.as_ptr().add(self.pos) as *const u32) as u64) << self.nbits;
+            }
+            self.pos += 4;
+            self.nbits += 32;
+        }
         while self.nbits < n {
             if self.pos == self.len {
                 if !self.fill()? {
@@ -168,6 +182,7 @@ impl<R: Read> Bits<R> {
         Ok(self.nbits)
     }
 
+    #[inline]
     pub(crate) fn bits(&mut self, n: u32) -> io::Result<u32> {
         if n == 0 {
             return Ok(0);
@@ -186,7 +201,7 @@ impl<R: Read> Bits<R> {
 
     /// Drops the bits to the next byte boundary.
     pub(crate) fn align(&mut self) {
-        let r = self.nbits % 8;
+        let r = self.nbits & 7;
         self.bitbuf >>= r;
         self.nbits -= r;
     }
@@ -227,16 +242,21 @@ impl<R: Read> Bits<R> {
         Ok(!self.fill()?)
     }
 
+    #[inline]
     fn decode(&mut self, h: &Huffman) -> io::Result<u32> {
         let have = self.want(FAST_BITS)?;
-        let e = h.fast[(self.bitbuf & ((1u64 << FAST_BITS) - 1)) as usize] as u32;
-        if e != 0 && (e & 15) <= have {
-            let l = e & 15;
+        let e = unsafe { *h.fast.as_ptr().add((self.bitbuf & FAST_MASK) as usize) } as u32;
+        let l = e & 15;
+        if l != 0 && l <= have {
             self.bitbuf >>= l;
             self.nbits -= l;
             return Ok(e >> 4);
         }
-        // Longer codes, a bit at a time (as zlib's puff).
+        self.decode_slow(h)
+    }
+
+    #[inline(never)]
+    fn decode_slow(&mut self, h: &Huffman) -> io::Result<u32> {
         let mut code: i32 = 0;
         let mut first: i32 = 0;
         let mut index: i32 = 0;
@@ -276,6 +296,38 @@ const HEADER: u8 = 0;
 const STORED: u8 = 1;
 const CODES: u8 = 2;
 const DONE: u8 = 3;
+
+/// Copies `count` bytes from the sliding window (`dist` bytes back) into both
+/// `out[n..n+count]` and `window[wpos..]`, returning the new `wpos`.
+#[inline(always)]
+unsafe fn copy_match(
+    winp: *mut u8,
+    mut wpos: usize,
+    outp: *mut u8,
+    mut n: usize,
+    dist: usize,
+    mut count: usize,
+) -> usize {
+    let mut from = (wpos + WINDOW - dist) & WINDOW_MASK;
+    // Fast non-overlapping, non-wrapping bulk copy: copy into `out` first
+    // (disjoint from `window`), then copy from `out` into `window` so `wpos
+    // < from < wpos + count` is always safe.
+    if dist >= count && from + count <= WINDOW && wpos + count <= WINDOW {
+        std::ptr::copy_nonoverlapping(winp.add(from), outp.add(n), count);
+        std::ptr::copy_nonoverlapping(outp.add(n), winp.add(wpos), count);
+        return (wpos + count) & WINDOW_MASK;
+    }
+    while count > 0 {
+        let b = *winp.add(from);
+        *outp.add(n) = b;
+        *winp.add(wpos) = b;
+        from = (from + 1) & WINDOW_MASK;
+        wpos = (wpos + 1) & WINDOW_MASK;
+        n += 1;
+        count -= 1;
+    }
+    wpos
+}
 
 /// A DEFLATE decoder over the bits of a reader: read gives the decoded
 /// bytes until the final block ends.
@@ -323,22 +375,144 @@ impl<R: Read> Inflater<R> {
         self.copy_len = 0;
     }
 
+    #[inline(always)]
     fn put(&mut self, out: &mut [u8], n: &mut usize, b: u8) {
         out[*n] = b;
         *n += 1;
         self.window[self.wpos] = b;
-        self.wpos = (self.wpos + 1) & (WINDOW - 1);
+        self.wpos = (self.wpos + 1) & WINDOW_MASK;
+    }
+
+    // Tight register-resident fast loop for CODES state while ample input &
+    // output buffer remain (returns updated `n`).
+    fn decode_codes_fast(&mut self, out: &mut [u8], mut n: usize) -> usize {
+        let out_limit = if out.len() > MAX_MATCH {
+            out.len() - MAX_MATCH
+        } else {
+            return n;
+        };
+        if self.src.len < 16 {
+            return n;
+        }
+        let in_limit = self.src.len - 16;
+        let lit_fast = match self.lit.as_ref() {
+            Some(h) => h.fast.as_ptr(),
+            None => return n,
+        };
+        let dist_fast = match self.dist.as_ref() {
+            Some(h) => h.fast.as_ptr(),
+            None => return n,
+        };
+        let bp = self.src.buf.as_ptr();
+        let outp = out.as_mut_ptr();
+        let winp = self.window.as_mut_ptr();
+        let mut pos = self.src.pos;
+        let mut bitbuf = self.src.bitbuf;
+        let mut nbits = self.src.nbits;
+        let mut wpos = self.wpos;
+
+        unsafe {
+            while n < out_limit && pos <= in_limit {
+                // Refill 32 clean bits in one unaligned load (guaranteed zero
+                // high bits).
+                if nbits < 32 {
+                    bitbuf |= (*(bp.add(pos) as *const u32) as u64) << nbits;
+                    pos += 4;
+                    nbits += 32;
+                }
+                let e = *lit_fast.add((bitbuf & FAST_MASK) as usize) as u32;
+                let l = e & 15;
+                if l == 0 {
+                    break;
+                }
+                let sym = e >> 4;
+                if sym < 256 {
+                    bitbuf >>= l;
+                    nbits -= l;
+                    *outp.add(n) = sym as u8;
+                    *winp.add(wpos) = sym as u8;
+                    n += 1;
+                    wpos = (wpos + 1) & WINDOW_MASK;
+                    continue;
+                }
+                if sym == 256 {
+                    bitbuf >>= l;
+                    nbits -= l;
+                    self.state = HEADER;
+                    break;
+                }
+                let li = (sym - 257) as usize;
+                if li >= 29 {
+                    break;
+                }
+                // Peek distance code before committing so we can bail cleanly
+                // on slow codes.
+                let le = LEN_EXTRA[li] as u32;
+                let mut tb = bitbuf >> l;
+                let mut tn = nbits - l;
+                let len = LEN_BASE[li] as usize + (tb & ((1u64 << le) - 1)) as usize;
+                tb >>= le;
+                tn -= le;
+                let pos_before = pos;
+                if tn < 24 {
+                    tb |= (*(bp.add(pos) as *const u32) as u64) << tn;
+                    pos += 4;
+                    tn += 32;
+                }
+                let de = *dist_fast.add((tb & FAST_MASK) as usize) as u32;
+                let dl = de & 15;
+                if dl == 0 {
+                    pos = pos_before;
+                    break;
+                }
+                let ds = (de >> 4) as usize;
+                if ds >= 30 {
+                    pos = pos_before;
+                    break;
+                }
+                let dex = DIST_EXTRA[ds] as u32;
+                tb >>= dl;
+                tn -= dl;
+                let dist = DIST_BASE[ds] as usize + (tb & ((1u64 << dex) - 1)) as usize;
+                tb >>= dex;
+                tn -= dex;
+                bitbuf = tb;
+                nbits = tn;
+                wpos = copy_match(winp, wpos, outp, n, dist, len);
+                n += len;
+            }
+        }
+        self.src.pos = pos;
+        self.src.bitbuf = bitbuf;
+        self.src.nbits = nbits;
+        self.wpos = wpos;
+        n
     }
 
     /// Decodes into out; 0 at the end of the stream.
     pub(crate) fn read_some(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let mut n = 0;
-        while n < out.len() {
+        let out_len = out.len();
+        while n < out_len {
             if self.copy_len > 0 {
-                let from = (self.wpos + WINDOW - self.copy_dist) & (WINDOW - 1);
-                let b = self.window[from];
-                self.put(out, &mut n, b);
-                self.copy_len -= 1;
+                let avail = out_len - n;
+                let k = if (self.copy_len as usize) < avail {
+                    self.copy_len as usize
+                } else {
+                    avail
+                };
+                unsafe {
+                    self.wpos = copy_match(
+                        self.window.as_mut_ptr(),
+                        self.wpos,
+                        out.as_mut_ptr(),
+                        n,
+                        self.copy_dist,
+                        k,
+                    );
+                }
+                n += k;
+                self.copy_len -= k as u32;
                 continue;
             }
             match self.state {
@@ -380,6 +554,12 @@ impl<R: Read> Inflater<R> {
                     self.stored_left -= 1;
                 }
                 CODES => {
+                    if self.src.pos + 16 <= self.src.len && n + MAX_MATCH < out_len {
+                        n = self.decode_codes_fast(out, n);
+                        if self.state != CODES || n >= out_len {
+                            continue;
+                        }
+                    }
                     let sym = self.src.decode(self.lit.as_ref().unwrap())?;
                     if sym < 256 {
                         self.put(out, &mut n, sym as u8);
@@ -458,3 +638,5 @@ impl<R: Read> Inflater<R> {
         Ok(())
     }
 }
+
+const MAX_MATCH: usize = 258;
