@@ -1,0 +1,104 @@
+use std::{
+    bench::{Bencher, black_box},
+    io::{Read, Write},
+};
+
+use compress::{
+    Compression,
+    read::{DeflateDecoder, GzDecoder, ZlibDecoder},
+    write::{DeflateEncoder, GzEncoder, ZlibEncoder},
+};
+
+fn make_payload(target_len: usize) -> Vec<u8> {
+    let chunk = b"{\"timestamp\":\"2026-04-18T12:34:56Z\",\"level\":\"INFO\",\"service\":\"fero-bench\",\"request_id\":1048576,\"status\":200,\"latency_ms\":4.25,\"path\":\"/api/v1/items?limit=50&sort=asc\"}\n";
+    let mut out = Vec::with_capacity(target_len + chunk.len());
+    while out.len() < target_len {
+        out.extend_from_slice(chunk);
+    }
+    out.truncate(target_len);
+    out
+}
+
+#[bench]
+fn deflate_compress_32k(b: &mut Bencher) {
+    let data = make_payload(32 * 1024);
+    b.set_bytes(data.len() as u64);
+    b.iter(|| {
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(black_box(data.as_slice())).unwrap();
+        let out = enc.finish().unwrap();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn deflate_decompress_32k(b: &mut Bencher) {
+    let data = make_payload(32 * 1024);
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data.as_slice()).unwrap();
+    let compressed = enc.finish().unwrap();
+
+    b.set_bytes(data.len() as u64);
+    b.iter(|| {
+        let mut dec = DeflateDecoder::new(black_box(compressed.as_slice()));
+        let mut out = Vec::with_capacity(data.len());
+        dec.read_to_end(&mut out).unwrap();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn zlib_compress_32k(b: &mut Bencher) {
+    let data = make_payload(32 * 1024);
+    b.set_bytes(data.len() as u64);
+    b.iter(|| {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(black_box(data.as_slice())).unwrap();
+        let out = enc.finish().unwrap();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn zlib_decompress_32k(b: &mut Bencher) {
+    let data = make_payload(32 * 1024);
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data.as_slice()).unwrap();
+    let compressed = enc.finish().unwrap();
+
+    b.set_bytes(data.len() as u64);
+    b.iter(|| {
+        let mut dec = ZlibDecoder::new(black_box(compressed.as_slice()));
+        let mut out = Vec::with_capacity(data.len());
+        dec.read_to_end(&mut out).unwrap();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn gzip_compress_32k(b: &mut Bencher) {
+    let data = make_payload(32 * 1024);
+    b.set_bytes(data.len() as u64);
+    b.iter(|| {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(black_box(data.as_slice())).unwrap();
+        let out = enc.finish().unwrap();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn gzip_decompress_32k(b: &mut Bencher) {
+    let data = make_payload(32 * 1024);
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data.as_slice()).unwrap();
+    let compressed = enc.finish().unwrap();
+
+    b.set_bytes(data.len() as u64);
+    b.iter(|| {
+        let mut dec = GzDecoder::new(black_box(compressed.as_slice()));
+        let mut out = Vec::with_capacity(data.len());
+        dec.read_to_end(&mut out).unwrap();
+        black_box(out.len())
+    });
+}
