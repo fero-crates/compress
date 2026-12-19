@@ -60,7 +60,7 @@
 //! }
 //! ```
 //!
-//! Decoding a zlib stream made by Python's `zlib.compress(b"Hello, world!")`:
+//! Decoding a zlib stream containing `"Hello, world!"`:
 //!
 //! ```
 //! use std::{hex, io::Read};
@@ -415,8 +415,7 @@ impl<R: Read> EncR<R> {
 ///
 /// # Examples
 ///
-/// Reading the header of a member made by Python's
-/// `gzip.GzipFile(filename='hello.txt', mtime=1700000000)`:
+/// Reading the header of a gzip member for `"hello.txt"` (mtime `1700000000`):
 ///
 /// ```
 /// use std::{hex, io::Read};
@@ -2358,7 +2357,8 @@ pub mod write {
     }
 }
 
-/// flate2's per-format paths: compress::gzip::read::GzDecoder and so on.
+/// Per-format paths: `compress::deflate::read::DeflateDecoder`,
+/// `compress::gzip::read::GzDecoder`, and so on.
 pub mod deflate {
     pub mod read {
         pub use crate::read::{DeflateDecoder, DeflateEncoder};
