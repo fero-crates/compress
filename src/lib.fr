@@ -736,7 +736,7 @@ impl<R: Read> Dec<R> {
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            if self.state == D_DONE || buf.len() == 0 {
+            if self.state == D_DONE || buf.is_empty() {
                 return Ok(0);
             }
             if self.state == D_HEADER {

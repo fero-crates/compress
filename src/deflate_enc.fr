@@ -138,7 +138,7 @@ fn code_lengths(freq: &[u32], max: u32) -> Vec<u8> {
             syms.push(i);
         }
     }
-    if syms.len() == 0 {
+    if syms.is_empty() {
         return lens;
     }
     if syms.len() == 1 {
@@ -613,7 +613,7 @@ impl Deflater {
 
     /// An empty stored block (a sync flush).
     pub(crate) fn sync(&mut self) {
-        if self.syms.len() > 0 {
+        if !self.syms.is_empty() {
             self.block(false);
         }
         self.w.put(0, 3);

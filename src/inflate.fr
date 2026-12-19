@@ -170,10 +170,8 @@ impl<R: Read> Bits<R> {
             self.nbits += 32;
         }
         while self.nbits < n {
-            if self.pos == self.len {
-                if !self.fill()? {
-                    break;
-                }
+            if self.pos == self.len && !self.fill()? {
+                break;
             }
             self.bitbuf |= (self.buf[self.pos] as u64) << self.nbits;
             self.pos += 1;
@@ -214,10 +212,8 @@ impl<R: Read> Bits<R> {
             self.nbits -= 8;
             return Ok(Some(b));
         }
-        if self.pos == self.len {
-            if !self.fill()? {
-                return Ok(None);
-            }
+        if self.pos == self.len && !self.fill()? {
+            return Ok(None);
         }
         let b = self.buf[self.pos];
         self.pos += 1;
