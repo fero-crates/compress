@@ -1,10 +1,13 @@
+use std::io::{Read, Write};
+
 // std::compress: decoding streams made by Python's zlib and gzip modules,
 // round trips through every level and format (writers and readers, a sync
 // flush, multi-member gzip), gzip headers, Drop finishing, corrupt input.
 use compress::{Compression, GzBuilder};
-use compress::read::{DeflateDecoder, GzDecoder, MultiGzDecoder, ZlibDecoder};
-use compress::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
-use std::io::{Read, Write};
+use compress::{
+    read::{DeflateDecoder, GzDecoder, MultiGzDecoder, ZlibDecoder},
+    write::{DeflateEncoder, GzEncoder, ZlibEncoder},
+};
 
 fn all<R: Read>(mut r: R) -> Vec<u8> {
     let mut v = Vec::new();
@@ -29,9 +32,15 @@ fn gz(data: &[u8], level: u32) -> Vec<u8> {
 // Text, runs, and bytes that do not compress.
 fn test_data() -> Vec<u8> {
     let mut data: Vec<u8> = Vec::new();
-    for i in 0..20000u32 { data.extend_from_slice(format!("line {} of the test\n", i % 97).as_bytes()); }
-    for i in 0..70000u32 { data.push((i.wrapping_mul(2654435761) >> 13) as u8); }
-    for _ in 0..100000 { data.push(b'z'); }
+    for i in 0..20000u32 {
+        data.extend_from_slice(format!("line {} of the test\n", i % 97).as_bytes());
+    }
+    for i in 0..70000u32 {
+        data.push((i.wrapping_mul(2654435761) >> 13) as u8);
+    }
+    for _ in 0..100000 {
+        data.push(b'z');
+    }
     data
 }
 
@@ -44,7 +53,12 @@ fn python_gzip() {
 
 #[test]
 fn python_zlib() {
-    let z = all(ZlibDecoder::new(&[0x78, 0x9c, 0xab, 0xca, 0xc9, 0x4c, 0x52, 0xa8, 0x1a, 0x89, 0x04, 0x00, 0xae, 0x9d, 0x5a, 0xd3][..]));
+    let z = all(ZlibDecoder::new(
+        &[
+            0x78, 0x9c, 0xab, 0xca, 0xc9, 0x4c, 0x52, 0xa8, 0x1a, 0x89, 0x04, 0x00, 0xae, 0x9d,
+            0x5a, 0xd3,
+        ][..],
+    ));
     assert_eq!(z.len(), 250);
     assert_eq!(String::from_utf8(z[0..10].to_vec()).unwrap().trim_end(), "zlib zlib");
 }
@@ -76,12 +90,15 @@ fn round_trips_every_level() {
         assert!(all(ZlibDecoder::new(zc.as_slice())) == data, "zlib level {}", level);
         let gc = gz(data.as_slice(), level);
         assert!(all(GzDecoder::new(gc.as_slice())) == data, "gzip level {}", level);
-        let rc = all(compress::read::ZlibEncoder::new(data.as_slice(), Compression::new(level)));
+        let rc = all(compress::read::ZlibEncoder::new(
+            data.as_slice(),
+            Compression::new(level),
+        ));
         assert!(all(ZlibDecoder::new(rc.as_slice())) == data, "read::ZlibEncoder level {}", level);
         let mut wd = compress::write::GzDecoder::new(Vec::new());
         wd.write_all(gc.as_slice()).unwrap();
         assert!(wd.finish().unwrap() == data, "write::GzDecoder level {}", level);
-        if level == 6 { assert!(gc.len() < data.len() / 3); }
+        assert!(level != 6 || gc.len() < data.len() / 3);
     }
     assert_eq!(all(GzDecoder::new(gz(b"", 6).as_slice())).len(), 0);
 }
@@ -96,7 +113,11 @@ fn multi_member_gzip() {
 
 #[test]
 fn gzip_header() {
-    let mut b = GzBuilder::new().filename("b.txt").comment("note").mtime(7).write(Vec::new(), Compression::default());
+    let mut b = GzBuilder::new()
+        .filename("b.txt")
+        .comment("note")
+        .mtime(7)
+        .write(Vec::new(), Compression::default());
     b.write_all(b"x").unwrap();
     let bc = b.finish().unwrap();
     let mut bd = GzDecoder::new(bc.as_slice());
