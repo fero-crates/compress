@@ -2,23 +2,20 @@
 //!
 //! Three formats are supported, all built on the DEFLATE algorithm:
 //!
-//! * raw DEFLATE ([RFC 1951]): [`crate::read::DeflateEncoder`],
-//!   [`crate::read::DeflateDecoder`] and the `write::` ones;
+//! * raw DEFLATE ([RFC 1951]): [`crate::read::DeflateEncoder`], [`crate::read::DeflateDecoder`] and
+//!   the `write::` ones;
 //! * zlib ([RFC 1950]): DEFLATE with a 2-byte header and an Adler-32 checksum:
 //!   [`crate::read::ZlibEncoder`], [`crate::read::ZlibDecoder`], ...;
-//! * gzip ([RFC 1952]): DEFLATE with a header (file name, comment, modification
-//!   time, ...) and a CRC-32 trailer: [`crate::read::GzEncoder`],
-//!   [`crate::read::GzDecoder`], [`crate::read::MultiGzDecoder`],
-//!   [`crate::GzBuilder`].
+//! * gzip ([RFC 1952]): DEFLATE with a header (file name, comment, modification time, ...) and a
+//!   CRC-32 trailer: [`crate::read::GzEncoder`], [`crate::read::GzDecoder`],
+//!   [`crate::read::MultiGzDecoder`], [`crate::GzBuilder`].
 //!
 //! Each encoder and decoder comes in two flavors:
 //!
-//! * [`crate::read`]: wraps a [`std::io::Read`] and is itself a reader; reading
-//!   from it gives the compressed (encoders) or decompressed (decoders) form of
-//!   what the inner reader gives;
-//! * [`crate::write`]: wraps a [`std::io::Write`] and is itself a writer; what
-//!   is written to it is compressed (encoders) or decompressed (decoders) into
-//!   the inner writer.
+//! * [`crate::read`]: wraps a [`std::io::Read`] and is itself a reader; reading from it gives the
+//!   compressed (encoders) or decompressed (decoders) form of what the inner reader gives;
+//! * [`crate::write`]: wraps a [`std::io::Write`] and is itself a writer; what is written to it is
+//!   compressed (encoders) or decompressed (decoders) into the inner writer.
 //!
 //! The types are also reachable per format
 //! (`compress::gzip::read::GzDecoder`, `compress::zlib::write::ZlibEncoder`,
@@ -33,8 +30,8 @@
 //!
 //! # Notes
 //!
-//! * The `write::` decoders keep everything written to them and decompress it
-//!   all at `finish`/`try_finish` (or `Drop`).
+//! * The `write::` decoders keep everything written to them and decompress it all at
+//!   `finish`/`try_finish` (or `Drop`).
 //! * Zlib preset dictionaries are not supported.
 //!
 //! # Examples
@@ -81,6 +78,8 @@
 //! [RFC 1950]: https://www.rfc-editor.org/rfc/rfc1950
 //! [RFC 1951]: https://www.rfc-editor.org/rfc/rfc1951
 //! [RFC 1952]: https://www.rfc-editor.org/rfc/rfc1952
+
+#![deny(missing_docs)]
 
 mod deflate_enc;
 mod inflate;
@@ -2368,34 +2367,48 @@ pub mod write {
     }
 }
 
-/// Per-format paths: `compress::deflate::read::DeflateDecoder`,
-/// `compress::gzip::read::GzDecoder`, and so on.
+/// Raw DEFLATE ([RFC 1951]) encoders and decoders.
+///
+/// [RFC 1951]: https://www.rfc-editor.org/rfc/rfc1951
 pub mod deflate {
+    /// Raw DEFLATE [`Read`](std::io::Read)-based encoder and decoder.
     pub mod read {
         pub use crate::read::{DeflateDecoder, DeflateEncoder};
     }
 
+    /// Raw DEFLATE [`Write`](std::io::Write)-based encoder and decoder.
     pub mod write {
         pub use crate::write::{DeflateDecoder, DeflateEncoder};
     }
 }
 
+/// Zlib ([RFC 1950]) encoders and decoders.
+///
+/// [RFC 1950]: https://www.rfc-editor.org/rfc/rfc1950
 pub mod zlib {
+    /// Zlib [`Read`](std::io::Read)-based encoder and decoder.
     pub mod read {
         pub use crate::read::{ZlibDecoder, ZlibEncoder};
     }
 
+    /// Zlib [`Write`](std::io::Write)-based encoder and decoder.
     pub mod write {
         pub use crate::write::{ZlibDecoder, ZlibEncoder};
     }
 }
 
+/// Gzip ([RFC 1952]) encoders, decoders, and header types.
+///
+/// [RFC 1952]: https://www.rfc-editor.org/rfc/rfc1952
 pub mod gzip {
     pub use crate::{GzBuilder, GzHeader};
+
+    /// Gzip [`Read`](std::io::Read)-based encoder and decoders.
     pub mod read {
         pub use crate::read::{GzDecoder, GzEncoder, MultiGzDecoder};
     }
 
+    /// Gzip [`Write`](std::io::Write)-based encoder and decoders.
     pub mod write {
         pub use crate::write::{GzDecoder, GzEncoder, MultiGzDecoder};
     }

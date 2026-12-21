@@ -1,6 +1,6 @@
 [package]
 name = "compress"
-version = "0.1.4"
+version = "0.1.5"
 description = "DEFLATE, zlib, and gzip compression and decompression streams"
 license = "MIT"
 repository = "https://github.com/fero-crates/compress"

@@ -221,13 +221,8 @@ impl<R: Read> Bits<R> {
     }
 
     pub(crate) fn need_byte(&mut self) -> io::Result<u8> {
-        match self.byte()? {
-            Some(b) => Ok(b),
-            None => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "stream ends early",
-            )),
-        }
+        self.byte()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "stream ends early"))
     }
 
     /// Whether the input has no more bytes.

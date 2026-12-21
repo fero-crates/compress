@@ -400,7 +400,7 @@ impl Deflater {
         let mut bestd = 0usize;
         let prev_p = self.prev.as_ptr();
         let origin = self.hash_origin;
-        let min_pos = if p > WINDOW - 1 { p - (WINDOW - 1) } else { 0 };
+        let min_pos = p.saturating_sub(WINDOW - 1);
         let min_pos = if min_pos < base { base } else { min_pos };
         unsafe {
             let p_first2 = *(dp.add(pi) as *const u16);
@@ -456,10 +456,8 @@ impl Deflater {
         let limit = self.end();
         let stop = if fin {
             limit
-        } else if limit >= MAX_MATCH {
-            limit - MAX_MATCH
         } else {
-            0
+            limit.saturating_sub(MAX_MATCH)
         };
         if self.level == 0 {
             // Stored blocks: full ones as input comes, the rest at the end.
@@ -571,11 +569,7 @@ impl Deflater {
 
     // Drops history more than a window behind pos.
     fn trim(&mut self) {
-        let keep_from = if self.pos > WINDOW {
-            self.pos - WINDOW
-        } else {
-            0
-        };
+        let keep_from = self.pos.saturating_sub(WINDOW);
         let keep = if keep_from < self.block_start {
             keep_from
         } else {
@@ -591,10 +585,10 @@ impl Deflater {
         if self.pos - self.hash_origin > 0x7000_0000 {
             let shift = (self.base - self.hash_origin) as u32;
             for h in self.head.iter_mut() {
-                *h = if *h > shift { *h - shift } else { 0 };
+                *h = (*h).saturating_sub(shift);
             }
             for p in self.prev.iter_mut() {
-                *p = if *p > shift { *p - shift } else { 0 };
+                *p = (*p).saturating_sub(shift);
             }
             self.hash_origin = self.base;
         }
