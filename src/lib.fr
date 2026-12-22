@@ -109,7 +109,9 @@ pub(crate) const CL_ORDER: [usize; 19] = [
 
 use std::io::{self, Read, Write};
 
+#[cfg(feature = "zlib")]
 use adler32::Adler32;
+#[cfg(feature = "gzip")]
 use crc32;
 use deflate_enc::Deflater;
 use inflate::{Bits, Inflater};
@@ -225,6 +227,144 @@ const RAW: u8 = 0;
 const ZLIB: u8 = 1;
 const GZIP: u8 = 2;
 
+#[cfg(feature = "zlib")]
+struct ZlibState {
+    adler: Adler32,
+}
+
+#[cfg(feature = "zlib")]
+impl ZlibState {
+    fn new() -> ZlibState {
+        ZlibState {
+            adler: Adler32::new(),
+        }
+    }
+
+    fn header(level: u32) -> Vec<u8> {
+        let flg = if level <= 1 {
+            0x01
+        } else if level <= 5 {
+            0x5e
+        } else if level == 6 {
+            0x9c
+        } else {
+            0xda
+        };
+        let mut v = Vec::new();
+        v.push(0x78u8);
+        v.push(flg as u8);
+        v
+    }
+
+    fn update(&mut self, b: &[u8]) {
+        self.adler.write_slice(b);
+    }
+
+    fn write_trailer(&self, v: &mut Vec<u8>) {
+        let a = self.adler.checksum();
+        v.push((a >> 24) as u8);
+        v.push((a >> 16) as u8);
+        v.push((a >> 8) as u8);
+        v.push(a as u8);
+    }
+
+    fn read_header<R: Read>(&mut self, s: &mut Bits<R>) -> io::Result<()> {
+        let cmf = s.need_byte()?;
+        let flg = s.need_byte()?;
+        if cmf & 0x0f != 8 || (cmf as u32 * 256 + flg as u32) % 31 != 0 {
+            return Err(bad("invalid zlib header"));
+        }
+        if flg & 0x20 != 0 {
+            return Err(bad("zlib preset dictionaries are not supported"));
+        }
+        Ok(())
+    }
+
+    fn verify_trailer<R: Read>(&self, s: &mut Bits<R>) -> io::Result<()> {
+        let mut a: u32 = 0;
+        for _ in 0..4 {
+            a = a << 8 | s.need_byte()? as u32;
+        }
+        if a != self.adler.checksum() {
+            return Err(bad("corrupt zlib stream: checksum mismatch"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(feature = "zlib"))]
+struct ZlibState;
+
+#[cfg(not(feature = "zlib"))]
+impl ZlibState {
+    fn new() -> ZlibState {
+        ZlibState
+    }
+
+    fn header(_level: u32) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn update(&mut self, _b: &[u8]) {}
+
+    fn write_trailer(&self, _v: &mut Vec<u8>) {}
+
+    fn read_header<R: Read>(&mut self, _s: &mut Bits<R>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn verify_trailer<R: Read>(&self, _s: &mut Bits<R>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "gzip")]
+struct GzipEncState {
+    crc: crc32::Hasher,
+}
+
+#[cfg(feature = "gzip")]
+impl GzipEncState {
+    fn new() -> GzipEncState {
+        GzipEncState {
+            crc: crc32::Hasher::new(),
+        }
+    }
+
+    fn update(&mut self, b: &[u8]) {
+        self.crc.update(b);
+    }
+
+    fn write_trailer(&self, total_in: u64, v: &mut Vec<u8>) {
+        let c = self.crc.clone().finalize();
+        let n = total_in as u32;
+        let mut k = 0;
+        while k < 4 {
+            v.push((c >> (8 * k)) as u8);
+            k += 1;
+        }
+        k = 0;
+        while k < 4 {
+            v.push((n >> (8 * k)) as u8);
+            k += 1;
+        }
+    }
+}
+
+#[cfg(not(feature = "gzip"))]
+struct GzipEncState;
+
+#[cfg(not(feature = "gzip"))]
+impl GzipEncState {
+    fn new() -> GzipEncState {
+        GzipEncState
+    }
+
+    fn update(&mut self, _b: &[u8]) {}
+
+    fn write_trailer(&self, _total_in: u64, _v: &mut Vec<u8>) {}
+}
+
 // --- Encoding ----------------------------------------------------------------
 
 // An encoder of one of the formats: input in, compressed bytes out.
@@ -233,31 +373,15 @@ struct Enc {
     fmt: u8,
     header: Vec<u8>,
     started: bool,
-    crc: crc32::Hasher,
-    adler: Adler32,
+    gz: GzipEncState,
+    zl: ZlibState,
     finished: bool,
-}
-
-fn zlib_header(level: u32) -> Vec<u8> {
-    let flg = if level <= 1 {
-        0x01
-    } else if level <= 5 {
-        0x5e
-    } else if level == 6 {
-        0x9c
-    } else {
-        0xda
-    };
-    let mut v = Vec::new();
-    v.push(0x78u8);
-    v.push(flg as u8);
-    v
 }
 
 impl Enc {
     fn new(fmt: u8, level: u32, header: Vec<u8>) -> Enc {
         let h = if fmt == ZLIB {
-            zlib_header(level)
+            ZlibState::header(level)
         } else {
             header
         };
@@ -266,8 +390,8 @@ impl Enc {
             fmt,
             header: h,
             started: false,
-            crc: crc32::Hasher::new(),
-            adler: Adler32::new(),
+            gz: GzipEncState::new(),
+            zl: ZlibState::new(),
             finished: false,
         }
     }
@@ -286,10 +410,10 @@ impl Enc {
     fn feed(&mut self, b: &[u8]) -> Vec<u8> {
         self.d.input(b);
         if self.fmt == GZIP {
-            self.crc.update(b);
+            self.gz.update(b);
         }
         if self.fmt == ZLIB {
-            self.adler.write_slice(b);
+            self.zl.update(b);
         }
         self.d.run(false);
         self.out()
@@ -309,24 +433,9 @@ impl Enc {
         self.d.run(true);
         let mut v = self.out();
         if self.fmt == ZLIB {
-            let a = self.adler.checksum();
-            v.push((a >> 24) as u8);
-            v.push((a >> 16) as u8);
-            v.push((a >> 8) as u8);
-            v.push(a as u8);
+            self.zl.write_trailer(&mut v);
         } else if self.fmt == GZIP {
-            let c = self.crc.clone().finalize();
-            let n = self.d.total_in as u32;
-            let mut k = 0;
-            while k < 4 {
-                v.push((c >> (8 * k)) as u8);
-                k += 1;
-            }
-            k = 0;
-            while k < 4 {
-                v.push((n >> (8 * k)) as u8);
-                k += 1;
-            }
+            self.gz.write_trailer(self.d.total_in, &mut v);
         }
         v
     }
@@ -447,6 +556,7 @@ impl<R: Read> EncR<R> {
 /// assert_eq!(h.mtime(), 1700000000);
 /// assert_eq!(h.operating_system(), 255); // unknown
 /// ```
+#[cfg(feature = "gzip")]
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct GzHeader {
     extra: Option<Vec<u8>>,
@@ -456,6 +566,7 @@ pub struct GzHeader {
     mtime: u32,
 }
 
+#[cfg(feature = "gzip")]
 impl GzHeader {
     /// Returns the `filename` field of this gzip header, if present.
     ///
@@ -598,8 +709,134 @@ impl GzHeader {
     }
 }
 
+#[cfg(any(feature = "zlib", feature = "gzip"))]
 fn bad(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+#[cfg(feature = "gzip")]
+struct GzipDecState {
+    crc: crc32::Hasher,
+    size: u32,
+    header: Option<GzHeader>,
+}
+
+#[cfg(feature = "gzip")]
+impl GzipDecState {
+    fn new() -> GzipDecState {
+        GzipDecState {
+            crc: crc32::Hasher::new(),
+            size: 0,
+            header: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.crc = crc32::Hasher::new();
+        self.size = 0;
+    }
+
+    fn update(&mut self, b: &[u8]) {
+        self.crc.update(b);
+        self.size = self.size.wrapping_add(b.len() as u32);
+    }
+
+    fn read_header<R: Read>(&mut self, s: &mut Bits<R>) -> io::Result<()> {
+        let mut h = [0u8; 10];
+        for i in 0..10 {
+            h[i] = s.need_byte()?;
+        }
+        if h[0] != 0x1f || h[1] != 0x8b {
+            return Err(bad("invalid gzip header"));
+        }
+        if h[2] != 8 {
+            return Err(bad("unsupported gzip compression method"));
+        }
+        let flg = h[3];
+        let mut gh = GzHeader::default();
+        gh.mtime = h[4] as u32 | (h[5] as u32) << 8 | (h[6] as u32) << 16 | (h[7] as u32) << 24;
+        gh.operating_system = h[9];
+        if flg & 4 != 0 {
+            let n = s.need_byte()? as usize | (s.need_byte()? as usize) << 8;
+            let mut x = Vec::new();
+            for _ in 0..n {
+                x.push(s.need_byte()?);
+            }
+            gh.extra = Some(x);
+        }
+        if flg & 8 != 0 {
+            let mut x = Vec::new();
+            loop {
+                let b = s.need_byte()?;
+                if b == 0 {
+                    break;
+                }
+                x.push(b);
+            }
+            gh.filename = Some(x);
+        }
+        if flg & 16 != 0 {
+            let mut x = Vec::new();
+            loop {
+                let b = s.need_byte()?;
+                if b == 0 {
+                    break;
+                }
+                x.push(b);
+            }
+            gh.comment = Some(x);
+        }
+        if flg & 2 != 0 {
+            s.need_byte()?;
+            s.need_byte()?;
+        }
+        self.header = Some(gh);
+        Ok(())
+    }
+
+    fn verify_trailer<R: Read>(&self, s: &mut Bits<R>) -> io::Result<()> {
+        let mut c: u32 = 0;
+        let mut n: u32 = 0;
+        let mut k = 0;
+        while k < 4 {
+            c |= (s.need_byte()? as u32) << (8 * k);
+            k += 1;
+        }
+        k = 0;
+        while k < 4 {
+            n |= (s.need_byte()? as u32) << (8 * k);
+            k += 1;
+        }
+        if c != self.crc.clone().finalize() {
+            return Err(bad("corrupt gzip stream: CRC mismatch"));
+        }
+        if n != self.size {
+            return Err(bad("corrupt gzip stream: length mismatch"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(feature = "gzip"))]
+struct GzipDecState;
+
+#[cfg(not(feature = "gzip"))]
+impl GzipDecState {
+    fn new() -> GzipDecState {
+        GzipDecState
+    }
+
+    fn reset(&mut self) {}
+
+    fn update(&mut self, _b: &[u8]) {}
+
+    fn read_header<R: Read>(&mut self, _s: &mut Bits<R>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn verify_trailer<R: Read>(&self, _s: &mut Bits<R>) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 const D_HEADER: u8 = 0;
@@ -612,10 +849,8 @@ struct Dec<R: Read> {
     fmt: u8,
     state: u8,
     multi: bool,
-    crc: crc32::Hasher,
-    adler: Adler32,
-    size: u32,
-    header: Option<GzHeader>,
+    gz: GzipDecState,
+    zl: ZlibState,
     total_out: u64,
 }
 
@@ -626,109 +861,27 @@ impl<R: Read> Dec<R> {
             fmt,
             state: D_HEADER,
             multi,
-            crc: crc32::Hasher::new(),
-            adler: Adler32::new(),
-            size: 0,
-            header: None,
+            gz: GzipDecState::new(),
+            zl: ZlibState::new(),
             total_out: 0,
         }
     }
 
     fn header_now(&mut self) -> io::Result<()> {
-        let s = &mut self.inf.src;
         if self.fmt == ZLIB {
-            let cmf = s.need_byte()?;
-            let flg = s.need_byte()?;
-            if cmf & 0x0f != 8 || (cmf as u32 * 256 + flg as u32) % 31 != 0 {
-                return Err(bad("invalid zlib header"));
-            }
-            if flg & 0x20 != 0 {
-                return Err(bad("zlib preset dictionaries are not supported"));
-            }
+            self.zl.read_header(&mut self.inf.src)?;
         } else if self.fmt == GZIP {
-            let mut h = [0u8; 10];
-            for i in 0..10 {
-                h[i] = s.need_byte()?;
-            }
-            if h[0] != 0x1f || h[1] != 0x8b {
-                return Err(bad("invalid gzip header"));
-            }
-            if h[2] != 8 {
-                return Err(bad("unsupported gzip compression method"));
-            }
-            let flg = h[3];
-            let mut gh = GzHeader::default();
-            gh.mtime = h[4] as u32 | (h[5] as u32) << 8 | (h[6] as u32) << 16 | (h[7] as u32) << 24;
-            gh.operating_system = h[9];
-            if flg & 4 != 0 {
-                let n = s.need_byte()? as usize | (s.need_byte()? as usize) << 8;
-                let mut x = Vec::new();
-                for _ in 0..n {
-                    x.push(s.need_byte()?);
-                }
-                gh.extra = Some(x);
-            }
-            if flg & 8 != 0 {
-                let mut x = Vec::new();
-                loop {
-                    let b = s.need_byte()?;
-                    if b == 0 {
-                        break;
-                    }
-                    x.push(b);
-                }
-                gh.filename = Some(x);
-            }
-            if flg & 16 != 0 {
-                let mut x = Vec::new();
-                loop {
-                    let b = s.need_byte()?;
-                    if b == 0 {
-                        break;
-                    }
-                    x.push(b);
-                }
-                gh.comment = Some(x);
-            }
-            if flg & 2 != 0 {
-                s.need_byte()?;
-                s.need_byte()?;
-            }
-            self.header = Some(gh);
+            self.gz.read_header(&mut self.inf.src)?;
         }
         Ok(())
     }
 
     fn trailer(&mut self) -> io::Result<()> {
         self.inf.src.align();
-        let s = &mut self.inf.src;
         if self.fmt == ZLIB {
-            let mut a: u32 = 0;
-            for _ in 0..4 {
-                a = a << 8 | s.need_byte()? as u32;
-            }
-            if a != self.adler.checksum() {
-                return Err(bad("corrupt zlib stream: checksum mismatch"));
-            }
+            self.zl.verify_trailer(&mut self.inf.src)?;
         } else if self.fmt == GZIP {
-            let mut c: u32 = 0;
-            let mut n: u32 = 0;
-            let mut k = 0;
-            while k < 4 {
-                c |= (s.need_byte()? as u32) << (8 * k);
-                k += 1;
-            }
-            k = 0;
-            while k < 4 {
-                n |= (s.need_byte()? as u32) << (8 * k);
-                k += 1;
-            }
-            if c != self.crc.clone().finalize() {
-                return Err(bad("corrupt gzip stream: CRC mismatch"));
-            }
-            if n != self.size {
-                return Err(bad("corrupt gzip stream: length mismatch"));
-            }
+            self.gz.verify_trailer(&mut self.inf.src)?;
         }
         Ok(())
     }
@@ -745,11 +898,10 @@ impl<R: Read> Dec<R> {
             let n = self.inf.read_some(buf)?;
             if n > 0 {
                 if self.fmt == GZIP {
-                    self.crc.update(&buf[0..n]);
-                    self.size = self.size.wrapping_add(n as u32);
+                    self.gz.update(&buf[0..n]);
                 }
                 if self.fmt == ZLIB {
-                    self.adler.write_slice(&buf[0..n]);
+                    self.zl.update(&buf[0..n]);
                 }
                 self.total_out += n as u64;
                 return Ok(n);
@@ -758,8 +910,7 @@ impl<R: Read> Dec<R> {
             if self.fmt == GZIP && self.multi && !self.inf.src.at_end()? {
                 // The next member.
                 self.inf.restart();
-                self.crc = crc32::Hasher::new();
-                self.size = 0;
+                self.gz.reset();
                 self.state = D_HEADER;
                 continue;
             }
@@ -836,12 +987,14 @@ impl<W: Write> DecW<W> {
 /// assert_eq!(h.comment(), Some(&b"test file, please delete"[..]));
 /// assert_eq!(h.mtime(), 1700000000);
 /// ```
+#[cfg(feature = "gzip")]
 #[derive(Clone, Default)]
 pub struct GzBuilder {
     h: GzHeader,
     has_os: bool,
 }
 
+#[cfg(feature = "gzip")]
 impl GzBuilder {
     /// Creates a new blank builder with no header by default.
     ///
@@ -1129,7 +1282,11 @@ impl GzBuilder {
 pub mod read {
     use std::io::{self, Read};
 
-    use crate::{Compression, Dec, Enc, EncR, GZIP, GzBuilder, GzHeader, RAW, ZLIB};
+    #[cfg(feature = "zlib")]
+    use crate::ZLIB;
+    use crate::{Compression, Dec, Enc, EncR, RAW};
+    #[cfg(feature = "gzip")]
+    use crate::{GZIP, GzBuilder, GzHeader};
 
     /// A DEFLATE encoder, or compressor.
     ///
@@ -1190,6 +1347,7 @@ pub mod read {
     ///     .unwrap();
     /// assert_eq!(s, "Hello World");
     /// ```
+    #[cfg(feature = "zlib")]
     pub struct ZlibEncoder<R: Read> {
         e: EncR<R>,
     }
@@ -1223,6 +1381,7 @@ pub mod read {
     ///     .unwrap();
     /// assert_eq!(s, "Hello World");
     /// ```
+    #[cfg(feature = "gzip")]
     pub struct GzEncoder<R: Read> {
         pub(crate) e: EncR<R>,
     }
@@ -1335,6 +1494,7 @@ pub mod read {
         }
     }
 
+    #[cfg(feature = "zlib")]
     impl<R: Read> ZlibEncoder<R> {
         /// Creates a new encoder which will read uncompressed data from the
         /// given stream and emit a zlib stream compressed at `level`.
@@ -1409,6 +1569,7 @@ pub mod read {
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<R: Read> GzEncoder<R> {
         /// Creates a new encoder which will read uncompressed data from the
         /// given stream and emit a gzip member compressed at `level`, with a
@@ -1459,12 +1620,14 @@ pub mod read {
         }
     }
 
+    #[cfg(feature = "zlib")]
     impl<R: Read> Read for ZlibEncoder<R> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.e.read(buf)
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<R: Read> Read for GzEncoder<R> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.e.read(buf)
@@ -1513,6 +1676,7 @@ pub mod read {
     /// d.read_to_end(&mut out).unwrap();
     /// assert_eq!(out, b"zlib data");
     /// ```
+    #[cfg(feature = "zlib")]
     pub struct ZlibDecoder<R: Read> {
         d: Dec<R>,
     }
@@ -1538,6 +1702,7 @@ pub mod read {
     /// assert_eq!(s, "Hello, world!");
     /// assert_eq!(d.header().unwrap().mtime(), 0);
     /// ```
+    #[cfg(feature = "gzip")]
     pub struct GzDecoder<R: Read> {
         d: Dec<R>,
     }
@@ -1564,6 +1729,7 @@ pub mod read {
     ///     .unwrap();
     /// assert_eq!(s, "Hello, world!");
     /// ```
+    #[cfg(feature = "gzip")]
     pub struct MultiGzDecoder<R: Read> {
         d: Dec<R>,
     }
@@ -1599,6 +1765,7 @@ pub mod read {
         }
     }
 
+    #[cfg(feature = "zlib")]
     impl<R: Read> ZlibDecoder<R> {
         /// Creates a decoder that reads a zlib stream from `r`.
         pub fn new(r: R) -> ZlibDecoder<R> {
@@ -1630,6 +1797,7 @@ pub mod read {
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<R: Read> GzDecoder<R> {
         /// Creates a decoder that reads the first gzip member from `r`.
         pub fn new(r: R) -> GzDecoder<R> {
@@ -1641,7 +1809,7 @@ pub mod read {
         /// Returns the member's header, once it has been read (after the
         /// first read), or `None` before that or if it was not valid.
         pub fn header(&self) -> Option<&GzHeader> {
-            match &self.d.header {
+            match &self.d.gz.header {
                 Some(h) => Some(h),
                 None => None,
             }
@@ -1665,6 +1833,7 @@ pub mod read {
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<R: Read> MultiGzDecoder<R> {
         /// Creates a decoder that reads every gzip member from `r`.
         pub fn new(r: R) -> MultiGzDecoder<R> {
@@ -1676,7 +1845,7 @@ pub mod read {
         /// Returns the header of the member being read, once it has been read
         /// (after the first read).
         pub fn header(&self) -> Option<&GzHeader> {
-            match &self.d.header {
+            match &self.d.gz.header {
                 Some(h) => Some(h),
                 None => None,
             }
@@ -1706,18 +1875,21 @@ pub mod read {
         }
     }
 
+    #[cfg(feature = "zlib")]
     impl<R: Read> Read for ZlibDecoder<R> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.d.read(buf)
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<R: Read> Read for GzDecoder<R> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.d.read(buf)
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<R: Read> Read for MultiGzDecoder<R> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.d.read(buf)
@@ -1729,7 +1901,11 @@ pub mod read {
 pub mod write {
     use std::io::{self, Write};
 
-    use crate::{Compression, DecW, Enc, EncW, GZIP, GzBuilder, RAW, ZLIB};
+    #[cfg(feature = "zlib")]
+    use crate::ZLIB;
+    use crate::{Compression, DecW, Enc, EncW, RAW};
+    #[cfg(feature = "gzip")]
+    use crate::{GZIP, GzBuilder};
 
     /// A DEFLATE encoder, or compressor: it compresses the bytes written
     /// to it into raw DEFLATE data (RFC 1951), which it writes to the
@@ -1781,6 +1957,7 @@ pub mod write {
     /// let z = e.finish().unwrap();
     /// assert_eq!(z[0], 0x78); // the zlib header
     /// ```
+    #[cfg(feature = "zlib")]
     pub struct ZlibEncoder<W: Write> {
         e: EncW<W>,
     }
@@ -1807,6 +1984,7 @@ pub mod write {
     /// let gz = e.finish().unwrap();
     /// assert_eq!(&gz[0..2], b"\x1f\x8b");
     /// ```
+    #[cfg(feature = "gzip")]
     pub struct GzEncoder<W: Write> {
         pub(crate) e: EncW<W>,
     }
@@ -1884,6 +2062,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "zlib")]
     impl<W: Write> ZlibEncoder<W> {
         /// Creates an encoder that writes a zlib stream compressed at `level`
         /// to `w`.
@@ -1941,6 +2120,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "zlib")]
     impl<W: Write> Drop for ZlibEncoder<W> {
         fn drop(&mut self) {
             if self.e.inner.is_some() {
@@ -1949,6 +2129,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<W: Write> GzEncoder<W> {
         /// Creates an encoder that writes a gzip member compressed at `level`,
         /// with a default header, to `w`.
@@ -1992,6 +2173,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<W: Write> Drop for GzEncoder<W> {
         fn drop(&mut self) {
             if self.e.inner.is_some() {
@@ -2011,6 +2193,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "zlib")]
     impl<W: Write> Write for ZlibEncoder<W> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.e.write(buf)
@@ -2021,6 +2204,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<W: Write> Write for GzEncoder<W> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.e.write(buf)
@@ -2075,6 +2259,7 @@ pub mod write {
     /// d.write_all(z.as_slice()).unwrap();
     /// assert_eq!(d.finish().unwrap(), b"Hello, world!");
     /// ```
+    #[cfg(feature = "zlib")]
     pub struct ZlibDecoder<W: Write> {
         d: DecW<W>,
     }
@@ -2103,6 +2288,7 @@ pub mod write {
     /// d.write_all(gz.as_slice()).unwrap();
     /// assert_eq!(d.finish().unwrap(), b"round trip");
     /// ```
+    #[cfg(feature = "gzip")]
     pub struct GzDecoder<W: Write> {
         d: DecW<W>,
     }
@@ -2112,6 +2298,7 @@ pub mod write {
     ///
     /// The compressed data is kept until [`MultiGzDecoder::try_finish`],
     /// [`MultiGzDecoder::finish`], or `Drop`, which decode it all.
+    #[cfg(feature = "gzip")]
     pub struct MultiGzDecoder<W: Write> {
         d: DecW<W>,
     }
@@ -2175,6 +2362,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "zlib")]
     impl<W: Write> ZlibDecoder<W> {
         /// Creates a decoder that writes the decompressed data to `w`.
         pub fn new(w: W) -> ZlibDecoder<W> {
@@ -2216,6 +2404,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "zlib")]
     impl<W: Write> Drop for ZlibDecoder<W> {
         fn drop(&mut self) {
             if self.d.inner.is_some() {
@@ -2224,6 +2413,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<W: Write> GzDecoder<W> {
         /// Creates a decoder that writes the decompressed data to `w`.
         pub fn new(w: W) -> GzDecoder<W> {
@@ -2265,6 +2455,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<W: Write> Drop for GzDecoder<W> {
         fn drop(&mut self) {
             if self.d.inner.is_some() {
@@ -2273,6 +2464,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<W: Write> MultiGzDecoder<W> {
         /// Creates a decoder that writes the decompressed data to `w`.
         pub fn new(w: W) -> MultiGzDecoder<W> {
@@ -2314,6 +2506,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<W: Write> Drop for MultiGzDecoder<W> {
         fn drop(&mut self) {
             if self.d.inner.is_some() {
@@ -2333,6 +2526,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "zlib")]
     impl<W: Write> Write for ZlibDecoder<W> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.d.input.extend_from_slice(buf);
@@ -2344,6 +2538,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<W: Write> Write for GzDecoder<W> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.d.input.extend_from_slice(buf);
@@ -2355,6 +2550,7 @@ pub mod write {
         }
     }
 
+    #[cfg(feature = "gzip")]
     impl<W: Write> Write for MultiGzDecoder<W> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.d.input.extend_from_slice(buf);
@@ -2385,6 +2581,7 @@ pub mod deflate {
 /// Zlib ([RFC 1950]) encoders and decoders.
 ///
 /// [RFC 1950]: https://www.rfc-editor.org/rfc/rfc1950
+#[cfg(feature = "zlib")]
 pub mod zlib {
     /// Zlib [`Read`](std::io::Read)-based encoder and decoder.
     pub mod read {
@@ -2400,6 +2597,7 @@ pub mod zlib {
 /// Gzip ([RFC 1952]) encoders, decoders, and header types.
 ///
 /// [RFC 1952]: https://www.rfc-editor.org/rfc/rfc1952
+#[cfg(feature = "gzip")]
 pub mod gzip {
     pub use crate::{GzBuilder, GzHeader};
 
@@ -2414,5 +2612,13 @@ pub mod gzip {
     }
 }
 
-pub use read::{DeflateDecoder, GzDecoder, MultiGzDecoder, ZlibDecoder};
-pub use write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+pub use read::DeflateDecoder;
+#[cfg(feature = "zlib")]
+pub use read::ZlibDecoder;
+#[cfg(feature = "gzip")]
+pub use read::{GzDecoder, MultiGzDecoder};
+pub use write::DeflateEncoder;
+#[cfg(feature = "gzip")]
+pub use write::GzEncoder;
+#[cfg(feature = "zlib")]
+pub use write::ZlibEncoder;
