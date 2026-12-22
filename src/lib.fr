@@ -935,9 +935,8 @@ impl<W: Write> DecW<W> {
             return Ok(());
         }
         self.done = true;
-        let w = match self.inner.as_mut() {
-            Some(w) => w,
-            None => return Ok(()),
+        let Some(w) = self.inner.as_mut() else {
+            return Ok(());
         };
         let src: &[u8] = self.input.as_slice();
         let mut d = Dec::new(src, self.fmt, self.multi);
