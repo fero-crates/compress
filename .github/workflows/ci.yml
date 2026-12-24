@@ -30,5 +30,19 @@ jobs:
           irm https://raw.githubusercontent.com/fero-lang/fero/main/install.ps1 | iex
           "$env:USERPROFILE\.fero\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
+      - name: Format check
+        run: fero fmt --check
+
+      - name: Check
+        run: |
+          fero check --all-targets -D warnings
+          fero check --all-targets --all-features -D warnings
+          fero check --no-default-features -D warnings
+
       - name: Test
-        run: fero test --check -D warnings
+        run: |
+          fero test --check -D warnings
+          fero test --check --all-features -D warnings
+
+      - name: Docs
+        run: fero doc --no-deps --all-features -D warnings

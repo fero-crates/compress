@@ -12,9 +12,9 @@
 //!
 //! Each encoder and decoder comes in two flavors:
 //!
-//! * [`crate::read`]: wraps a [`std::io::Read`] and is itself a reader; reading from it gives the
+//! * [`crate::read`]: wraps a `std::io::Read` and is itself a reader; reading from it gives the
 //!   compressed (encoders) or decompressed (decoders) form of what the inner reader gives;
-//! * [`crate::write`]: wraps a [`std::io::Write`] and is itself a writer; what is written to it is
+//! * [`crate::write`]: wraps a `std::io::Write` and is itself a writer; what is written to it is
 //!   compressed (encoders) or decompressed (decoders) into the inner writer.
 //!
 //! The types are also reachable per format
@@ -1249,7 +1249,7 @@ impl GzBuilder {
     }
 }
 
-/// Types which operate over [`Read`](std::io::Read) streams, both encoders
+/// Types which operate over `std::io::Read` streams, both encoders
 /// and decoders for the various formats.
 ///
 /// Each type wraps a reader and is a reader itself: an encoder gives the
@@ -1289,7 +1289,7 @@ pub mod read {
 
     /// A DEFLATE encoder, or compressor.
     ///
-    /// This structure implements a [`Read`](std::io::Read) interface: it
+    /// This structure implements a `std::io::Read` interface: it
     /// takes a stream of uncompressed data from the inner reader and gives
     /// the compressed data (raw DEFLATE, RFC 1951, with no header or
     /// checksum) when read from.
@@ -1320,7 +1320,7 @@ pub mod read {
 
     /// A zlib encoder, or compressor.
     ///
-    /// This structure implements a [`Read`](std::io::Read) interface: it
+    /// This structure implements a `std::io::Read` interface: it
     /// takes a stream of uncompressed data from the inner reader and gives a
     /// zlib stream (RFC 1950: a 2-byte header, the DEFLATE data and an
     /// Adler-32 checksum) when read from.
@@ -1353,7 +1353,7 @@ pub mod read {
 
     /// A gzip encoder, or compressor.
     ///
-    /// This structure implements a [`Read`](std::io::Read) interface: it
+    /// This structure implements a `std::io::Read` interface: it
     /// takes a stream of uncompressed data from the inner reader and gives a
     /// gzip member (RFC 1952) when read from. [`GzEncoder::new`] writes a
     /// default header; use [`crate::GzBuilder::read`] for a custom
@@ -2325,7 +2325,7 @@ pub mod write {
         ///
         /// # Errors
         ///
-        /// An [`io::ErrorKind::InvalidData`] error if the data is not a
+        /// An `io::ErrorKind::InvalidData` error if the data is not a
         /// valid stream, and the underlying writer's errors.
         pub fn try_finish(&mut self) -> io::Result<()> {
             self.d.try_finish()
@@ -2335,7 +2335,7 @@ pub mod write {
         ///
         /// # Errors
         ///
-        /// An [`io::ErrorKind::InvalidData`] error if the data is not a valid
+        /// An `io::ErrorKind::InvalidData` error if the data is not a valid
         /// stream, and the underlying writer's errors.
         pub fn finish(mut self) -> io::Result<W> {
             self.d.try_finish()?;
@@ -2375,7 +2375,7 @@ pub mod write {
         ///
         /// # Errors
         ///
-        /// An [`io::ErrorKind::InvalidData`] error if the data is not a valid
+        /// An `io::ErrorKind::InvalidData` error if the data is not a valid
         /// stream, and the underlying writer's errors.
         pub fn try_finish(&mut self) -> io::Result<()> {
             self.d.try_finish()
@@ -2385,7 +2385,7 @@ pub mod write {
         ///
         /// # Errors
         ///
-        /// An [`io::ErrorKind::InvalidData`] error if the data is not a valid
+        /// An `io::ErrorKind::InvalidData` error if the data is not a valid
         /// stream, and the underlying writer's errors.
         pub fn finish(mut self) -> io::Result<W> {
             self.d.try_finish()?;
@@ -2426,7 +2426,7 @@ pub mod write {
         ///
         /// # Errors
         ///
-        /// An [`io::ErrorKind::InvalidData`] error if the data is not a valid
+        /// An `io::ErrorKind::InvalidData` error if the data is not a valid
         /// stream, and the underlying writer's errors.
         pub fn try_finish(&mut self) -> io::Result<()> {
             self.d.try_finish()
@@ -2436,7 +2436,7 @@ pub mod write {
         ///
         /// # Errors
         ///
-        /// An [`io::ErrorKind::InvalidData`] error if the data is not a valid
+        /// An `io::ErrorKind::InvalidData` error if the data is not a valid
         /// stream, and the underlying writer's errors.
         pub fn finish(mut self) -> io::Result<W> {
             self.d.try_finish()?;
@@ -2477,7 +2477,7 @@ pub mod write {
         ///
         /// # Errors
         ///
-        /// An [`io::ErrorKind::InvalidData`] error if the data is not a valid
+        /// An `io::ErrorKind::InvalidData` error if the data is not a valid
         /// stream, and the underlying writer's errors.
         pub fn try_finish(&mut self) -> io::Result<()> {
             self.d.try_finish()
@@ -2487,7 +2487,7 @@ pub mod write {
         ///
         /// # Errors
         ///
-        /// An [`io::ErrorKind::InvalidData`] error if the data is not a valid
+        /// An `io::ErrorKind::InvalidData` error if the data is not a valid
         /// stream, and the underlying writer's errors.
         pub fn finish(mut self) -> io::Result<W> {
             self.d.try_finish()?;
@@ -2566,12 +2566,12 @@ pub mod write {
 ///
 /// [RFC 1951]: https://www.rfc-editor.org/rfc/rfc1951
 pub mod deflate {
-    /// Raw DEFLATE [`Read`](std::io::Read)-based encoder and decoder.
+    /// Raw DEFLATE `std::io::Read`-based encoder and decoder.
     pub mod read {
         pub use crate::read::{DeflateDecoder, DeflateEncoder};
     }
 
-    /// Raw DEFLATE [`Write`](std::io::Write)-based encoder and decoder.
+    /// Raw DEFLATE `std::io::Write`-based encoder and decoder.
     pub mod write {
         pub use crate::write::{DeflateDecoder, DeflateEncoder};
     }
@@ -2582,12 +2582,12 @@ pub mod deflate {
 /// [RFC 1950]: https://www.rfc-editor.org/rfc/rfc1950
 #[cfg(feature = "zlib")]
 pub mod zlib {
-    /// Zlib [`Read`](std::io::Read)-based encoder and decoder.
+    /// Zlib `std::io::Read`-based encoder and decoder.
     pub mod read {
         pub use crate::read::{ZlibDecoder, ZlibEncoder};
     }
 
-    /// Zlib [`Write`](std::io::Write)-based encoder and decoder.
+    /// Zlib `std::io::Write`-based encoder and decoder.
     pub mod write {
         pub use crate::write::{ZlibDecoder, ZlibEncoder};
     }
@@ -2600,12 +2600,12 @@ pub mod zlib {
 pub mod gzip {
     pub use crate::{GzBuilder, GzHeader};
 
-    /// Gzip [`Read`](std::io::Read)-based encoder and decoders.
+    /// Gzip `std::io::Read`-based encoder and decoders.
     pub mod read {
         pub use crate::read::{GzDecoder, GzEncoder, MultiGzDecoder};
     }
 
-    /// Gzip [`Write`](std::io::Write)-based encoder and decoders.
+    /// Gzip `std::io::Write`-based encoder and decoders.
     pub mod write {
         pub use crate::write::{GzDecoder, GzEncoder, MultiGzDecoder};
     }
