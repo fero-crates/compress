@@ -304,14 +304,18 @@ unsafe fn copy_match(
     // (disjoint from `window`), then copy from `out` into `window` so `wpos
     // < from < wpos + count` is always safe.
     if dist >= count && from + count <= WINDOW && wpos + count <= WINDOW {
-        std::ptr::copy_nonoverlapping(winp.add(from), outp.add(n), count);
-        std::ptr::copy_nonoverlapping(outp.add(n), winp.add(wpos), count);
+        unsafe {
+            std::ptr::copy_nonoverlapping(winp.add(from), outp.add(n), count);
+            std::ptr::copy_nonoverlapping(outp.add(n), winp.add(wpos), count);
+        }
         return (wpos + count) & WINDOW_MASK;
     }
     while count > 0 {
-        let b = *winp.add(from);
-        *outp.add(n) = b;
-        *winp.add(wpos) = b;
+        unsafe {
+            let b = *winp.add(from);
+            *outp.add(n) = b;
+            *winp.add(wpos) = b;
+        }
         from = (from + 1) & WINDOW_MASK;
         wpos = (wpos + 1) & WINDOW_MASK;
         n += 1;

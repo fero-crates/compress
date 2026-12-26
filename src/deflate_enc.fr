@@ -266,11 +266,13 @@ fn codes(lens: &[u8]) -> Vec<u16> {
 
 #[inline(always)]
 unsafe fn hash3_ptr(dp: *const u8, i: usize, dlen: usize) -> usize {
-    let v = if i + 4 <= dlen {
-        let bytes = std::ptr::read_unaligned(dp.add(i) as *const [u8; 4]);
-        u32::from_le_bytes(bytes) & 0x00ff_ffff
-    } else {
-        (*dp.add(i) as u32) | ((*dp.add(i + 1) as u32) << 8) | ((*dp.add(i + 2) as u32) << 16)
+    let v = unsafe {
+        if i + 4 <= dlen {
+            let bytes = std::ptr::read_unaligned(dp.add(i) as *const [u8; 4]);
+            u32::from_le_bytes(bytes) & 0x00ff_ffff
+        } else {
+            (*dp.add(i) as u32) | ((*dp.add(i + 1) as u32) << 8) | ((*dp.add(i + 2) as u32) << 16)
+        }
     };
     (v.wrapping_mul(0x1e35a7bd) >> (32 - HASH_BITS)) as usize
 }
