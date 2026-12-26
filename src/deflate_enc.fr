@@ -98,8 +98,9 @@ impl BitWriter {
             if cur + 4 > self.out.capacity() {
                 self.out.reserve(4096);
             }
+            let bytes = (self.acc as u32).to_le_bytes();
             unsafe {
-                *(self.out.as_mut_ptr().add(cur) as *mut u32) = self.acc as u32;
+                std::ptr::write_unaligned(self.out.as_mut_ptr().add(cur) as *mut [u8; 4], bytes);
                 self.out.set_len(cur + 4);
             }
             self.acc >>= 32;
@@ -266,7 +267,8 @@ fn codes(lens: &[u8]) -> Vec<u16> {
 #[inline(always)]
 unsafe fn hash3_ptr(dp: *const u8, i: usize, dlen: usize) -> usize {
     let v = if i + 4 <= dlen {
-        *(dp.add(i) as *const u32) & 0x00ff_ffff
+        let bytes = std::ptr::read_unaligned(dp.add(i) as *const [u8; 4]);
+        u32::from_le_bytes(bytes) & 0x00ff_ffff
     } else {
         (*dp.add(i) as u32) | ((*dp.add(i + 1) as u32) << 8) | ((*dp.add(i + 2) as u32) << 16)
     };
@@ -397,13 +399,16 @@ impl Deflater {
             }
         }
         let mut best = if prev_len >= MIN_MATCH { prev_len } else { 2 };
+        if best >= maxlen {
+            return (0, 0);
+        }
         let mut bestd = 0usize;
         let prev_p = self.prev.as_ptr();
         let origin = self.hash_origin;
         let min_pos = p.saturating_sub(WINDOW - 1);
         let min_pos = if min_pos < base { base } else { min_pos };
         unsafe {
-            let p_first2 = *(dp.add(pi) as *const u16);
+            let p_first2 = std::ptr::read_unaligned(dp.add(pi) as *const u16);
             let mut p_end = *dp.add(pi + best);
             let mut p_end_prev = *dp.add(pi + best - 1);
             while cand_rel != 0 && chain > 0 {
@@ -414,11 +419,17 @@ impl Deflater {
                 let ci = c - base;
                 if *dp.add(ci + best) == p_end
                     && *dp.add(ci + best - 1) == p_end_prev
-                    && *(dp.add(ci) as *const u16) == p_first2
+                    && std::ptr::read_unaligned(dp.add(ci) as *const u16) == p_first2
                 {
                     let mut l = 2usize;
                     while l + 8 <= maxlen {
-                        let x = *(dp.add(ci + l) as *const u64) ^ *(dp.add(pi + l) as *const u64);
+                        let a = u64::from_le_bytes(std::ptr::read_unaligned(
+                            dp.add(ci + l) as *const [u8; 8]
+                        ));
+                        let b = u64::from_le_bytes(std::ptr::read_unaligned(
+                            dp.add(pi + l) as *const [u8; 8]
+                        ));
+                        let x = a ^ b;
                         if x != 0 {
                             l += (x.trailing_zeros() >> 3) as usize;
                             break;

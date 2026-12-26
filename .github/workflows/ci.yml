@@ -40,12 +40,17 @@ jobs:
         run: |
           fero check --all-targets -D warnings
           fero check --all-targets --all-features -D warnings
-          fero check --no-default-features -D warnings
+          fero check --all-targets --no-default-features -D warnings
+          fero check --all-targets --no-default-features --features zlib -D warnings
+          fero check --all-targets --no-default-features --features gzip -D warnings
 
       - name: Test
         run: |
-          fero test --check -D warnings
-          fero test --check --all-features -D warnings
+          fero test
+          fero test --all-features
+          fero test --no-default-features
+          fero test --no-default-features --features zlib
+          fero test --no-default-features --features gzip
 
       - name: Docs
         run: fero doc --no-deps --all-features -D warnings

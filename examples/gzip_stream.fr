@@ -1,0 +1,64 @@
+#[cfg(feature = "gzip")]
+mod demo {
+    use std::{
+        fs::{self, File},
+        io::{self, Read},
+    };
+
+    use compress::{Compression, GzBuilder, read::GzDecoder};
+
+    pub(crate) fn run() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("fero_compress_ex_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+
+        let src_path = dir.join("sample.txt");
+        let gz_path = dir.join("sample.txt.gz");
+        let payload = "Fero streaming gzip compression example.\n".repeat(64);
+        fs::write(&src_path, payload.as_bytes())?;
+
+        // Stream source file into a gzip file with custom header metadata.
+        {
+            let mut src = File::open(&src_path)?;
+            let dst = File::create(&gz_path)?;
+            let mut enc = GzBuilder::new()
+                .filename("sample.txt")
+                .comment("compressed with compress example")
+                .mtime(1700000000)
+                .write(dst, Compression::default());
+            io::copy(&mut src, &mut enc)?;
+            enc.try_finish()?;
+            let total_in = enc.total_in();
+            let total_out = enc.total_out();
+            enc.finish()?;
+            println!("compressed {} bytes -> {} bytes", total_in, total_out);
+        }
+
+        // Stream back through GzDecoder and verify content + header.
+        {
+            let file = File::open(&gz_path)?;
+            let mut dec = GzDecoder::new(file);
+            let mut recovered = String::new();
+            dec.read_to_string(&mut recovered)?;
+            assert_eq!(recovered, payload);
+            let hdr = dec.header().unwrap();
+            println!(
+                "decompressed {} bytes (filename={:?}, mtime={})",
+                dec.total_out(),
+                hdr.filename(),
+                hdr.mtime()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "gzip")]
+fn main() {
+    demo::run().unwrap();
+}
+
+#[cfg(not(feature = "gzip"))]
+fn main() {}

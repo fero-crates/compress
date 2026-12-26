@@ -3,11 +3,11 @@ use std::{
     io::{Read, Write},
 };
 
-use compress::{
-    Compression,
-    read::{DeflateDecoder, GzDecoder, ZlibDecoder},
-    write::{DeflateEncoder, GzEncoder, ZlibEncoder},
-};
+use compress::{Compression, read::DeflateDecoder, write::DeflateEncoder};
+#[cfg(feature = "gzip")]
+use compress::{read::GzDecoder, write::GzEncoder};
+#[cfg(feature = "zlib")]
+use compress::{read::ZlibDecoder, write::ZlibEncoder};
 
 fn make_payload(target_len: usize) -> Vec<u8> {
     let chunk = b"{\"timestamp\":\"2026-04-18T12:34:56Z\",\"level\":\"INFO\",\"service\":\"fero-bench\",\"request_id\":1048576,\"status\":200,\"latency_ms\":4.25,\"path\":\"/api/v1/items?limit=50&sort=asc\"}\n";
@@ -47,6 +47,7 @@ fn deflate_decompress_32k(b: &mut Bencher) {
     });
 }
 
+#[cfg(feature = "zlib")]
 #[bench]
 fn zlib_compress_32k(b: &mut Bencher) {
     let data = make_payload(32 * 1024);
@@ -59,6 +60,7 @@ fn zlib_compress_32k(b: &mut Bencher) {
     });
 }
 
+#[cfg(feature = "zlib")]
 #[bench]
 fn zlib_decompress_32k(b: &mut Bencher) {
     let data = make_payload(32 * 1024);
@@ -75,6 +77,7 @@ fn zlib_decompress_32k(b: &mut Bencher) {
     });
 }
 
+#[cfg(feature = "gzip")]
 #[bench]
 fn gzip_compress_32k(b: &mut Bencher) {
     let data = make_payload(32 * 1024);
@@ -87,6 +90,7 @@ fn gzip_compress_32k(b: &mut Bencher) {
     });
 }
 
+#[cfg(feature = "gzip")]
 #[bench]
 fn gzip_decompress_32k(b: &mut Bencher) {
     let data = make_payload(32 * 1024);

@@ -1,0 +1,1171 @@
+// Stream format traits, per-format encoder/decoder state, and generic
+// streaming wrappers. Using static trait dispatch keeps disabled features
+// completely absent and avoids per-format field overhead on raw DEFLATE.
+
+use std::io::{self, Read, Write};
+
+#[cfg(feature = "zlib")]
+use adler32::Adler32;
+#[cfg(feature = "gzip")]
+use crc32;
+
+#[cfg(feature = "gzip")]
+use crate::{Compression, read, write};
+use crate::{
+    deflate_enc::Deflater,
+    inflate::{Bits, Inflater},
+};
+
+#[cfg(any(feature = "zlib", feature = "gzip"))]
+fn bad(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+// --- Encoder formats ---------------------------------------------------------
+
+pub(crate) trait EncFormat {
+    fn validate(&self) -> io::Result<()>;
+    fn header(&self, level: u32) -> Vec<u8>;
+    fn update(&mut self, b: &[u8]);
+    fn write_trailer(&self, total_in: u64, out: &mut Vec<u8>);
+}
+
+pub(crate) struct RawEnc;
+
+impl EncFormat for RawEnc {
+    fn validate(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn header(&self, _level: u32) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn update(&mut self, _b: &[u8]) {}
+
+    fn write_trailer(&self, _total_in: u64, _out: &mut Vec<u8>) {}
+}
+
+#[cfg(feature = "zlib")]
+pub(crate) struct ZlibEnc {
+    adler: Adler32,
+}
+
+#[cfg(feature = "zlib")]
+impl ZlibEnc {
+    pub(crate) fn new() -> ZlibEnc {
+        ZlibEnc {
+            adler: Adler32::new(),
+        }
+    }
+}
+
+#[cfg(feature = "zlib")]
+impl EncFormat for ZlibEnc {
+    fn validate(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn header(&self, level: u32) -> Vec<u8> {
+        let flg = if level <= 1 {
+            0x01
+        } else if level <= 5 {
+            0x5e
+        } else if level == 6 {
+            0x9c
+        } else {
+            0xda
+        };
+        let mut v = Vec::with_capacity(2);
+        v.push(0x78u8);
+        v.push(flg as u8);
+        v
+    }
+
+    fn update(&mut self, b: &[u8]) {
+        self.adler.write_slice(b);
+    }
+
+    fn write_trailer(&self, _total_in: u64, out: &mut Vec<u8>) {
+        let a = self.adler.checksum();
+        out.push((a >> 24) as u8);
+        out.push((a >> 16) as u8);
+        out.push((a >> 8) as u8);
+        out.push(a as u8);
+    }
+}
+
+#[cfg(feature = "gzip")]
+pub(crate) struct GzipEnc {
+    crc: crc32::Hasher,
+    header: Vec<u8>,
+    err: Option<&'static str>,
+}
+
+#[cfg(feature = "gzip")]
+impl GzipEnc {
+    pub(crate) fn new(header: Vec<u8>) -> GzipEnc {
+        GzipEnc {
+            crc: crc32::Hasher::new(),
+            header,
+            err: None,
+        }
+    }
+
+    pub(crate) fn with_error(msg: &'static str) -> GzipEnc {
+        GzipEnc {
+            crc: crc32::Hasher::new(),
+            header: Vec::new(),
+            err: Some(msg),
+        }
+    }
+}
+
+#[cfg(feature = "gzip")]
+impl EncFormat for GzipEnc {
+    fn validate(&self) -> io::Result<()> {
+        match self.err {
+            Some(msg) => Err(io::Error::new(io::ErrorKind::InvalidInput, msg)),
+            None => Ok(()),
+        }
+    }
+
+    fn header(&self, _level: u32) -> Vec<u8> {
+        self.header.clone()
+    }
+
+    fn update(&mut self, b: &[u8]) {
+        self.crc.update(b);
+    }
+
+    fn write_trailer(&self, total_in: u64, out: &mut Vec<u8>) {
+        let c = self.crc.clone().finalize();
+        let n = total_in as u32;
+        let mut k = 0;
+        while k < 4 {
+            out.push((c >> (8 * k)) as u8);
+            k += 1;
+        }
+        k = 0;
+        while k < 4 {
+            out.push((n >> (8 * k)) as u8);
+            k += 1;
+        }
+    }
+}
+
+// --- Encoding wrappers -------------------------------------------------------
+
+pub(crate) struct Enc<F: EncFormat> {
+    d: Deflater,
+    fmt: F,
+    level: u32,
+    started: bool,
+    pub(crate) finished: bool,
+}
+
+impl<F: EncFormat> Enc<F> {
+    pub(crate) fn new(fmt: F, level: u32) -> Enc<F> {
+        Enc {
+            d: Deflater::new(level),
+            fmt,
+            level,
+            started: false,
+            finished: false,
+        }
+    }
+
+    fn out(&mut self) -> Vec<u8> {
+        let body = self.d.take();
+        if self.started {
+            return body;
+        }
+        self.started = true;
+        let mut v = self.fmt.header(self.level);
+        if v.is_empty() {
+            return body;
+        }
+        v.extend_from_slice(body.as_slice());
+        v
+    }
+
+    pub(crate) fn feed(&mut self, b: &[u8]) -> io::Result<Vec<u8>> {
+        self.fmt.validate()?;
+        self.d.input(b);
+        self.fmt.update(b);
+        self.d.run(false);
+        Ok(self.out())
+    }
+
+    pub(crate) fn sync(&mut self) -> io::Result<Vec<u8>> {
+        self.fmt.validate()?;
+        self.d.run(false);
+        self.d.sync();
+        Ok(self.out())
+    }
+
+    pub(crate) fn finish(&mut self) -> io::Result<Vec<u8>> {
+        self.fmt.validate()?;
+        if self.finished {
+            return Ok(Vec::new());
+        }
+        self.finished = true;
+        self.d.run(true);
+        let mut v = self.out();
+        self.fmt.write_trailer(self.d.total_in, &mut v);
+        Ok(v)
+    }
+
+    pub(crate) fn total_in(&self) -> u64 {
+        self.d.total_in
+    }
+}
+
+// A writer compressing into inner (Option so finish() can take it out
+// while Drop finishes otherwise).
+pub(crate) struct EncW<W: Write, F: EncFormat> {
+    pub(crate) inner: Option<W>,
+    pub(crate) e: Enc<F>,
+    pub(crate) total_out: u64,
+}
+
+impl<W: Write, F: EncFormat> EncW<W, F> {
+    pub(crate) fn new(w: W, fmt: F, level: u32) -> EncW<W, F> {
+        EncW {
+            inner: Some(w),
+            e: Enc::new(fmt, level),
+            total_out: 0,
+        }
+    }
+
+    pub(crate) fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.e.finished {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot write to a finished encoder",
+            ));
+        }
+        let out = self.e.feed(buf)?;
+        self.total_out += out.len() as u64;
+        self.inner.as_mut().unwrap().write_all(out.as_slice())?;
+        Ok(buf.len())
+    }
+
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
+        if self.e.finished {
+            return self.inner.as_mut().unwrap().flush();
+        }
+        let out = self.e.sync()?;
+        self.total_out += out.len() as u64;
+        let w = self.inner.as_mut().unwrap();
+        w.write_all(out.as_slice())?;
+        w.flush()
+    }
+
+    pub(crate) fn try_finish(&mut self) -> io::Result<()> {
+        let out = self.e.finish()?;
+        self.total_out += out.len() as u64;
+        if let Some(w) = self.inner.as_mut() {
+            if !out.is_empty() {
+                w.write_all(out.as_slice())?;
+            }
+            w.flush()?;
+        }
+        Ok(())
+    }
+}
+
+// A reader compressing what inner gives.
+pub(crate) struct EncR<R: Read, F: EncFormat> {
+    pub(crate) inner: R,
+    pub(crate) e: Enc<F>,
+    out: Vec<u8>,
+    pos: usize,
+    eof: bool,
+    pub(crate) total_out: u64,
+}
+
+impl<R: Read, F: EncFormat> EncR<R, F> {
+    pub(crate) fn new(inner: R, fmt: F, level: u32) -> EncR<R, F> {
+        EncR {
+            inner,
+            e: Enc::new(fmt, level),
+            out: Vec::new(),
+            pos: 0,
+            eof: false,
+            total_out: 0,
+        }
+    }
+
+    pub(crate) fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut chunk = [0u8; 32768];
+        while self.pos == self.out.len() {
+            if self.eof {
+                return Ok(0);
+            }
+            self.e.fmt.validate()?;
+            let n = self.inner.read(&mut chunk)?;
+            self.out = if n == 0 {
+                self.eof = true;
+                self.e.finish()?
+            } else {
+                self.e.feed(&chunk[0..n])?
+            };
+            self.pos = 0;
+        }
+        let n = std::cmp::min(buf.len(), self.out.len() - self.pos);
+        buf[0..n].copy_from_slice(&self.out[self.pos..self.pos + n]);
+        self.pos += n;
+        self.total_out += n as u64;
+        Ok(n)
+    }
+}
+
+// --- Decoder formats ---------------------------------------------------------
+
+pub(crate) trait DecFormat {
+    fn fresh(&self) -> Self;
+    fn read_header<R: Read>(&mut self, s: &mut Bits<R>) -> io::Result<()>;
+    fn update(&mut self, b: &[u8]);
+    fn verify_trailer<R: Read>(&self, s: &mut Bits<R>) -> io::Result<()>;
+    fn is_multi(&self) -> bool;
+    fn reset_member(&mut self);
+}
+
+pub(crate) struct RawDec;
+
+impl DecFormat for RawDec {
+    fn fresh(&self) -> RawDec {
+        RawDec
+    }
+
+    fn read_header<R: Read>(&mut self, _s: &mut Bits<R>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn update(&mut self, _b: &[u8]) {}
+
+    fn verify_trailer<R: Read>(&self, _s: &mut Bits<R>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn is_multi(&self) -> bool {
+        false
+    }
+
+    fn reset_member(&mut self) {}
+}
+
+#[cfg(feature = "zlib")]
+pub(crate) struct ZlibDec {
+    adler: Adler32,
+}
+
+#[cfg(feature = "zlib")]
+impl ZlibDec {
+    pub(crate) fn new() -> ZlibDec {
+        ZlibDec {
+            adler: Adler32::new(),
+        }
+    }
+}
+
+#[cfg(feature = "zlib")]
+impl DecFormat for ZlibDec {
+    fn fresh(&self) -> ZlibDec {
+        ZlibDec::new()
+    }
+
+    fn read_header<R: Read>(&mut self, s: &mut Bits<R>) -> io::Result<()> {
+        let cmf = s.need_byte()?;
+        let flg = s.need_byte()?;
+        if cmf & 0x0f != 8 || (cmf as u32 * 256 + flg as u32) % 31 != 0 {
+            return Err(bad("invalid zlib header"));
+        }
+        if flg & 0x20 != 0 {
+            return Err(bad("zlib preset dictionaries are not supported"));
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, b: &[u8]) {
+        self.adler.write_slice(b);
+    }
+
+    fn verify_trailer<R: Read>(&self, s: &mut Bits<R>) -> io::Result<()> {
+        let mut a: u32 = 0;
+        for _ in 0..4 {
+            a = a << 8 | s.need_byte()? as u32;
+        }
+        if a != self.adler.checksum() {
+            return Err(bad("corrupt zlib stream: checksum mismatch"));
+        }
+        Ok(())
+    }
+
+    fn is_multi(&self) -> bool {
+        false
+    }
+
+    fn reset_member(&mut self) {}
+}
+
+/// The header of a gzip member, as read by a gzip decoder.
+///
+/// The header carries optional metadata about the compressed data: the
+/// original file name, a comment, an "extra" field, the modification time
+/// and the operating system it was made on. Get it from
+/// [`crate::read::GzDecoder::header`] or [`crate::read::MultiGzDecoder::header`] once the
+/// decoder has started reading; build one for writing with [`GzBuilder`].
+///
+/// # Examples
+///
+/// Reading the header of a gzip member for `"hello.txt"` (mtime `1700000000`):
+///
+/// ```
+/// use std::io::Read;
+///
+/// use compress::read::GzDecoder;
+///
+/// // The header: magic, method, flags (FNAME), mtime, XFL, OS, "hello.txt\0".
+/// let mut gz = Vec::from([
+///     0x1f, 0x8b, 0x08, 0x08, 0x00, 0xf1, 0x53, 0x65, 0x02, 0xff, 0x68, 0x65, 0x6c, 0x6c, 0x6f,
+///     0x2e, 0x74, 0x78, 0x74, 0x00,
+/// ]);
+/// // The DEFLATE data, then the CRC-32 and the length.
+/// let body: [u8; 23] = [
+///     0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0xd7, 0x51, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0x51, 0x04, 0x00,
+///     0xe6, 0xc6, 0xe6, 0xeb, 0x0d, 0x00, 0x00, 0x00,
+/// ];
+/// gz.extend_from_slice(body.as_slice());
+///
+/// let mut d = GzDecoder::new(gz.as_slice());
+/// let mut s = String::new();
+/// d.read_to_string(&mut s).unwrap();
+/// assert_eq!(s, "Hello, world!");
+///
+/// let h = d.header().unwrap();
+/// assert_eq!(h.filename(), Some(&b"hello.txt"[..]));
+/// assert_eq!(h.comment(), None);
+/// assert_eq!(h.mtime(), 1700000000);
+/// assert_eq!(h.operating_system(), 255); // unknown
+/// ```
+#[cfg(feature = "gzip")]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct GzHeader {
+    extra: Option<Vec<u8>>,
+    filename: Option<Vec<u8>>,
+    comment: Option<Vec<u8>>,
+    operating_system: u8,
+    mtime: u32,
+}
+
+#[cfg(feature = "gzip")]
+impl GzHeader {
+    /// Returns the `filename` field of this gzip header, if present.
+    ///
+    /// The name is returned as bytes, without the terminating zero; RFC 1952
+    /// says it is ISO 8859-1 (Latin-1) text.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{Read, Write};
+    ///
+    /// use compress::{Compression, GzBuilder, read::GzDecoder};
+    ///
+    /// let mut e = GzBuilder::new()
+    ///     .filename("notes.txt")
+    ///     .write(Vec::new(), Compression::default());
+    /// e.write_all(b"text").unwrap();
+    /// let gz = e.finish().unwrap();
+    ///
+    /// let mut d = GzDecoder::new(gz.as_slice());
+    /// let mut out = Vec::new();
+    /// d.read_to_end(&mut out).unwrap();
+    /// assert_eq!(d.header().unwrap().filename(), Some(&b"notes.txt"[..]));
+    /// ```
+    pub fn filename(&self) -> Option<&[u8]> {
+        match &self.filename {
+            Some(v) => Some(v.as_slice()),
+            None => None,
+        }
+    }
+
+    /// Returns the `extra` field of this gzip header, if present.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{Read, Write};
+    ///
+    /// use compress::{Compression, GzBuilder, read::GzDecoder};
+    ///
+    /// let mut e = GzBuilder::new()
+    ///     .extra(b"AB\x02\x00hi")
+    ///     .write(Vec::new(), Compression::fast());
+    /// e.write_all(b"data").unwrap();
+    /// let gz = e.finish().unwrap();
+    ///
+    /// let mut d = GzDecoder::new(gz.as_slice());
+    /// let mut out = Vec::new();
+    /// d.read_to_end(&mut out).unwrap();
+    /// assert_eq!(d.header().unwrap().extra(), Some(&b"AB\x02\x00hi"[..]));
+    /// ```
+    pub fn extra(&self) -> Option<&[u8]> {
+        match &self.extra {
+            Some(v) => Some(v.as_slice()),
+            None => None,
+        }
+    }
+
+    /// Returns the `comment` field of this gzip header, if present.
+    ///
+    /// The comment is returned as bytes, without the terminating zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{Read, Write};
+    ///
+    /// use compress::{Compression, GzBuilder, read::GzDecoder};
+    ///
+    /// let mut e = GzBuilder::new()
+    ///     .comment("made by fero")
+    ///     .write(Vec::new(), Compression::default());
+    /// e.write_all(b"data").unwrap();
+    /// let gz = e.finish().unwrap();
+    ///
+    /// let mut d = GzDecoder::new(gz.as_slice());
+    /// let mut out = Vec::new();
+    /// d.read_to_end(&mut out).unwrap();
+    /// assert_eq!(d.header().unwrap().comment(), Some(&b"made by fero"[..]));
+    /// ```
+    pub fn comment(&self) -> Option<&[u8]> {
+        match &self.comment {
+            Some(v) => Some(v.as_slice()),
+            None => None,
+        }
+    }
+
+    /// Returns the `operating_system` field of this gzip header.
+    ///
+    /// The values are those of RFC 1952 (0: FAT, 3: Unix, 7: Macintosh,
+    /// 11: NTFS, 255: unknown, ...). [`GzBuilder`] writes 255 unless
+    /// [`GzBuilder::operating_system`] sets it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{Read, Write};
+    ///
+    /// use compress::{Compression, GzBuilder, read::GzDecoder};
+    ///
+    /// let mut e = GzBuilder::new()
+    ///     .operating_system(3)
+    ///     .write(Vec::new(), Compression::default());
+    /// e.write_all(b"data").unwrap();
+    /// let gz = e.finish().unwrap();
+    ///
+    /// let mut d = GzDecoder::new(gz.as_slice());
+    /// let mut out = Vec::new();
+    /// d.read_to_end(&mut out).unwrap();
+    /// assert_eq!(d.header().unwrap().operating_system(), 3);
+    /// ```
+    pub fn operating_system(&self) -> u8 {
+        self.operating_system
+    }
+
+    /// Returns the `mtime` field of this gzip header: the modification time
+    /// of the original file in seconds since the Unix epoch, or 0 if it is
+    /// not known.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{Read, Write};
+    ///
+    /// use compress::{Compression, GzBuilder, read::GzDecoder};
+    ///
+    /// let mut e = GzBuilder::new()
+    ///     .mtime(1234567890)
+    ///     .write(Vec::new(), Compression::default());
+    /// e.write_all(b"data").unwrap();
+    /// let gz = e.finish().unwrap();
+    ///
+    /// let mut d = GzDecoder::new(gz.as_slice());
+    /// let mut out = Vec::new();
+    /// d.read_to_end(&mut out).unwrap();
+    /// assert_eq!(d.header().unwrap().mtime(), 1234567890);
+    /// ```
+    pub fn mtime(&self) -> u32 {
+        self.mtime
+    }
+}
+
+#[cfg(feature = "gzip")]
+pub(crate) struct GzipDec {
+    crc: crc32::Hasher,
+    size: u32,
+    pub(crate) header: Option<GzHeader>,
+    multi: bool,
+}
+
+#[cfg(feature = "gzip")]
+impl GzipDec {
+    pub(crate) fn new(multi: bool) -> GzipDec {
+        GzipDec {
+            crc: crc32::Hasher::new(),
+            size: 0,
+            header: None,
+            multi,
+        }
+    }
+}
+
+#[cfg(feature = "gzip")]
+impl DecFormat for GzipDec {
+    fn fresh(&self) -> GzipDec {
+        GzipDec::new(self.multi)
+    }
+
+    fn read_header<R: Read>(&mut self, s: &mut Bits<R>) -> io::Result<()> {
+        let mut h = [0u8; 10];
+        for i in 0..10 {
+            h[i] = s.need_byte()?;
+        }
+        if h[0] != 0x1f || h[1] != 0x8b {
+            return Err(bad("invalid gzip header"));
+        }
+        if h[2] != 8 {
+            return Err(bad("unsupported gzip compression method"));
+        }
+        let flg = h[3];
+        let mut gh = GzHeader::default();
+        gh.mtime = h[4] as u32 | (h[5] as u32) << 8 | (h[6] as u32) << 16 | (h[7] as u32) << 24;
+        gh.operating_system = h[9];
+        if flg & 4 != 0 {
+            let n = s.need_byte()? as usize | (s.need_byte()? as usize) << 8;
+            let mut x = Vec::with_capacity(n);
+            for _ in 0..n {
+                x.push(s.need_byte()?);
+            }
+            gh.extra = Some(x);
+        }
+        if flg & 8 != 0 {
+            let mut x = Vec::new();
+            loop {
+                let b = s.need_byte()?;
+                if b == 0 {
+                    break;
+                }
+                x.push(b);
+            }
+            gh.filename = Some(x);
+        }
+        if flg & 16 != 0 {
+            let mut x = Vec::new();
+            loop {
+                let b = s.need_byte()?;
+                if b == 0 {
+                    break;
+                }
+                x.push(b);
+            }
+            gh.comment = Some(x);
+        }
+        if flg & 2 != 0 {
+            s.need_byte()?;
+            s.need_byte()?;
+        }
+        self.header = Some(gh);
+        Ok(())
+    }
+
+    fn update(&mut self, b: &[u8]) {
+        self.crc.update(b);
+        self.size = self.size.wrapping_add(b.len() as u32);
+    }
+
+    fn verify_trailer<R: Read>(&self, s: &mut Bits<R>) -> io::Result<()> {
+        let mut c: u32 = 0;
+        let mut n: u32 = 0;
+        let mut k = 0;
+        while k < 4 {
+            c |= (s.need_byte()? as u32) << (8 * k);
+            k += 1;
+        }
+        k = 0;
+        while k < 4 {
+            n |= (s.need_byte()? as u32) << (8 * k);
+            k += 1;
+        }
+        if c != self.crc.clone().finalize() {
+            return Err(bad("corrupt gzip stream: CRC mismatch"));
+        }
+        if n != self.size {
+            return Err(bad("corrupt gzip stream: length mismatch"));
+        }
+        Ok(())
+    }
+
+    fn is_multi(&self) -> bool {
+        self.multi
+    }
+
+    fn reset_member(&mut self) {
+        self.crc = crc32::Hasher::new();
+        self.size = 0;
+    }
+}
+
+// --- Decoding wrappers -------------------------------------------------------
+
+const D_HEADER: u8 = 0;
+const D_BODY: u8 = 1;
+const D_DONE: u8 = 2;
+
+pub(crate) struct Dec<R: Read, F: DecFormat> {
+    pub(crate) inf: Inflater<R>,
+    pub(crate) fmt: F,
+    state: u8,
+    pub(crate) total_out: u64,
+}
+
+impl<R: Read, F: DecFormat> Dec<R, F> {
+    pub(crate) fn new(inner: R, fmt: F) -> Dec<R, F> {
+        Dec {
+            inf: Inflater::new(Bits::new(inner)),
+            fmt,
+            state: D_HEADER,
+            total_out: 0,
+        }
+    }
+
+    pub(crate) fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.state == D_DONE || buf.is_empty() {
+                return Ok(0);
+            }
+            if self.state == D_HEADER {
+                self.fmt.read_header(&mut self.inf.src)?;
+                self.state = D_BODY;
+            }
+            let n = self.inf.read_some(buf)?;
+            if n > 0 {
+                self.fmt.update(&buf[0..n]);
+                self.total_out += n as u64;
+                return Ok(n);
+            }
+            self.inf.src.align();
+            self.fmt.verify_trailer(&mut self.inf.src)?;
+            if self.fmt.is_multi() && !self.inf.src.at_end()? {
+                self.inf.restart();
+                self.fmt.reset_member();
+                self.state = D_HEADER;
+                continue;
+            }
+            self.state = D_DONE;
+        }
+    }
+}
+
+// A writer decompressing into inner: the input is kept until finish (the
+// decoder pulls its input).
+pub(crate) struct DecW<W: Write, F: DecFormat> {
+    pub(crate) inner: Option<W>,
+    fmt: F,
+    input: Vec<u8>,
+    written: u64,
+    done: bool,
+}
+
+impl<W: Write, F: DecFormat> DecW<W, F> {
+    pub(crate) fn new(w: W, fmt: F) -> DecW<W, F> {
+        DecW {
+            inner: Some(w),
+            fmt,
+            input: Vec::new(),
+            written: 0,
+            done: false,
+        }
+    }
+
+    pub(crate) fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.done {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot write to a finished decoder",
+            ));
+        }
+        self.input.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    pub(crate) fn try_finish(&mut self) -> io::Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        let Some(w) = self.inner.as_mut() else {
+            return Ok(());
+        };
+        let src: &[u8] = self.input.as_slice();
+        let mut d = Dec::new(src, self.fmt.fresh());
+        let mut buf = [0u8; 32768];
+        let resume_from = self.written;
+        let mut skipped: u64 = 0;
+        loop {
+            let n = d.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let n_u64 = n as u64;
+            let mut off = if skipped < resume_from {
+                let rem = resume_from - skipped;
+                if rem >= n_u64 {
+                    skipped += n_u64;
+                    continue;
+                }
+                skipped = resume_from;
+                rem as usize
+            } else {
+                0
+            };
+            while off < n {
+                match w.write(&buf[off..n]) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "failed to write whole buffer",
+                        ));
+                    }
+                    Ok(k) => {
+                        off += k;
+                        self.written += k as u64;
+                    }
+                    Err(e) => {
+                        if e.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        w.flush()?;
+        self.done = true;
+        self.input.clear();
+        Ok(())
+    }
+}
+
+// --- GzBuilder ---------------------------------------------------------------
+
+/// A builder structure to create a new gzip encoder with a custom header.
+///
+/// By default the header has no file name, comment or extra field, a
+/// modification time of 0 (unknown) and an operating system of 255
+/// (unknown). The setters consume and return the builder so they chain;
+/// [`GzBuilder::write`] and [`GzBuilder::read`] then make an encoder that
+/// writes this header.
+///
+/// If an invalid header field is configured (`extra` longer than 65,535 bytes,
+/// or a `filename`/`comment` containing an embedded NUL byte), encoding
+/// operations on the resulting encoder return an `io::ErrorKind::InvalidInput`
+/// error rather than emitting a corrupt header.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::{Read, Write};
+///
+/// use compress::{Compression, GzBuilder, read::GzDecoder};
+///
+/// let mut e = GzBuilder::new()
+///     .filename("hello_world.txt")
+///     .comment("test file, please delete")
+///     .mtime(1700000000)
+///     .write(Vec::new(), Compression::default());
+/// e.write_all(b"hello world").unwrap();
+/// let gz = e.finish().unwrap();
+///
+/// let mut d = GzDecoder::new(gz.as_slice());
+/// let mut s = String::new();
+/// d.read_to_string(&mut s).unwrap();
+/// assert_eq!(s, "hello world");
+/// let h = d.header().unwrap();
+/// assert_eq!(h.filename(), Some(&b"hello_world.txt"[..]));
+/// assert_eq!(h.comment(), Some(&b"test file, please delete"[..]));
+/// assert_eq!(h.mtime(), 1700000000);
+/// ```
+#[cfg(feature = "gzip")]
+#[derive(Clone, Default)]
+pub struct GzBuilder {
+    h: GzHeader,
+    has_os: bool,
+}
+
+#[cfg(feature = "gzip")]
+impl GzBuilder {
+    /// Creates a new blank builder with no header by default.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    ///
+    /// use compress::{Compression, GzBuilder};
+    ///
+    /// let mut e = GzBuilder::new().write(Vec::new(), Compression::default());
+    /// e.write_all(b"x").unwrap();
+    /// let gz = e.finish().unwrap();
+    /// // Magic, method 8 (DEFLATE), no flags, mtime 0, XFL 0, OS 255.
+    /// assert_eq!(&gz[0..10], b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff");
+    /// ```
+    pub fn new() -> GzBuilder {
+        GzBuilder::default()
+    }
+
+    /// Configures the file name in the gzip header (written with a
+    /// terminating zero; embedded NUL bytes are rejected with
+    /// `io::ErrorKind::InvalidInput` when encoding).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    ///
+    /// use compress::{Compression, GzBuilder};
+    ///
+    /// let mut e = GzBuilder::new()
+    ///     .filename("a.txt")
+    ///     .write(Vec::new(), Compression::default());
+    /// e.write_all(b"x").unwrap();
+    /// let gz = e.finish().unwrap();
+    /// assert_eq!(gz[3], 0x08); // FNAME
+    /// assert_eq!(&gz[10..16], b"a.txt\x00");
+    /// ```
+    pub fn filename<S: Into<Vec<u8>>>(mut self, name: S) -> GzBuilder {
+        self.h.filename = Some(name.into());
+        self
+    }
+
+    /// Configures the comment in the gzip header (written with a terminating
+    /// zero; embedded NUL bytes are rejected with `io::ErrorKind::InvalidInput`
+    /// when encoding).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    ///
+    /// use compress::{Compression, GzBuilder};
+    ///
+    /// let mut e = GzBuilder::new()
+    ///     .comment("hi")
+    ///     .write(Vec::new(), Compression::default());
+    /// e.write_all(b"x").unwrap();
+    /// let gz = e.finish().unwrap();
+    /// assert_eq!(gz[3], 0x10); // FCOMMENT
+    /// assert_eq!(&gz[10..13], b"hi\x00");
+    /// ```
+    pub fn comment<S: Into<Vec<u8>>>(mut self, c: S) -> GzBuilder {
+        self.h.comment = Some(c.into());
+        self
+    }
+
+    /// Configures the `extra` field in the gzip header (at most 65,535
+    /// bytes; RFC 1952 makes it a list of subfields, each a 2-byte id, a
+    /// 2-byte little-endian length and the data). Values longer than 65,535
+    /// bytes are rejected with `io::ErrorKind::InvalidInput` when encoding.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    ///
+    /// use compress::{Compression, GzBuilder};
+    ///
+    /// let mut e = GzBuilder::new()
+    ///     .extra(b"AB\x01\x00z")
+    ///     .write(Vec::new(), Compression::default());
+    /// e.write_all(b"x").unwrap();
+    /// let gz = e.finish().unwrap();
+    /// assert_eq!(gz[3], 0x04); // FEXTRA
+    /// // The length (little-endian), then the field.
+    /// assert_eq!(&gz[10..17], b"\x05\x00AB\x01\x00z");
+    /// ```
+    pub fn extra<S: Into<Vec<u8>>>(mut self, x: S) -> GzBuilder {
+        self.h.extra = Some(x.into());
+        self
+    }
+
+    /// Configures the `mtime` field in the gzip header: the modification
+    /// time in seconds since the Unix epoch (0, the default, means unknown).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    ///
+    /// use compress::{Compression, GzBuilder};
+    ///
+    /// let mut e = GzBuilder::new()
+    ///     .mtime(0x01020304)
+    ///     .write(Vec::new(), Compression::default());
+    /// e.write_all(b"x").unwrap();
+    /// let gz = e.finish().unwrap();
+    /// assert_eq!(&gz[4..8], b"\x04\x03\x02\x01"); // little-endian
+    /// ```
+    pub fn mtime(mut self, t: u32) -> GzBuilder {
+        self.h.mtime = t;
+        self
+    }
+
+    /// Configures the `operating_system` field in the gzip header (RFC 1952
+    /// values: 0 FAT, 3 Unix, 7 Macintosh, 11 NTFS, 255 unknown, ...;
+    /// 255 if not set).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    ///
+    /// use compress::{Compression, GzBuilder};
+    ///
+    /// let mut e = GzBuilder::new()
+    ///     .operating_system(3)
+    ///     .write(Vec::new(), Compression::default());
+    /// e.write_all(b"x").unwrap();
+    /// let gz = e.finish().unwrap();
+    /// assert_eq!(gz[9], 3);
+    /// ```
+    pub fn operating_system(mut self, os: u8) -> GzBuilder {
+        self.h.operating_system = os;
+        self.has_os = true;
+        self
+    }
+
+    fn build_header(&self, level: u32) -> Result<Vec<u8>, &'static str> {
+        if let Some(x) = &self.h.extra {
+            if x.len() > u16::MAX as usize {
+                return Err("gzip extra field exceeds 65535 bytes");
+            }
+        }
+        if let Some(x) = &self.h.filename {
+            if x.iter().any(|b| *b == 0) {
+                return Err("gzip filename must not contain NUL bytes");
+            }
+        }
+        if let Some(x) = &self.h.comment {
+            if x.iter().any(|b| *b == 0) {
+                return Err("gzip comment must not contain NUL bytes");
+            }
+        }
+        let mut v = Vec::new();
+        let mut flg = 0u8;
+        if self.h.extra.is_some() {
+            flg |= 4;
+        }
+        if self.h.filename.is_some() {
+            flg |= 8;
+        }
+        if self.h.comment.is_some() {
+            flg |= 16;
+        }
+        v.extend_from_slice(&[0x1fu8, 0x8b, 8, flg]);
+        let t = self.h.mtime;
+        v.extend_from_slice(&[t as u8, (t >> 8) as u8, (t >> 16) as u8, (t >> 24) as u8]);
+        v.push(if level >= 9 {
+            2
+        } else if level <= 1 {
+            4
+        } else {
+            0
+        });
+        v.push(if self.has_os {
+            self.h.operating_system
+        } else {
+            255
+        });
+        if let Some(x) = &self.h.extra {
+            v.push(x.len() as u8);
+            v.push((x.len() >> 8) as u8);
+            v.extend_from_slice(x.as_slice());
+        }
+        if let Some(x) = &self.h.filename {
+            v.extend_from_slice(x.as_slice());
+            v.push(0);
+        }
+        if let Some(x) = &self.h.comment {
+            v.extend_from_slice(x.as_slice());
+            v.push(0);
+        }
+        Ok(v)
+    }
+
+    /// Consumes this builder, creating a writer encoder in the process.
+    ///
+    /// The data written to the returned [`crate::write::GzEncoder`] is
+    /// compressed at `level` into a gzip member with this header, written to
+    /// `w`. The XFL byte of the header is 2 for level 9 and 4 for levels 0
+    /// and 1, as zlib writes it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{Read, Write};
+    ///
+    /// use compress::{Compression, GzBuilder, read::GzDecoder};
+    ///
+    /// let mut e = GzBuilder::new()
+    ///     .filename("data.bin")
+    ///     .write(Vec::new(), Compression::best());
+    /// e.write_all(b"some data").unwrap();
+    /// let gz = e.finish().unwrap();
+    /// assert_eq!(gz[8], 2); // XFL: maximum compression
+    ///
+    /// let mut out = Vec::new();
+    /// GzDecoder::new(gz.as_slice()).read_to_end(&mut out).unwrap();
+    /// assert_eq!(out, b"some data");
+    /// ```
+    pub fn write<W: Write>(self, w: W, level: Compression) -> write::GzEncoder<W> {
+        let fmt = match self.build_header(level.level()) {
+            Ok(hdr) => GzipEnc::new(hdr),
+            Err(msg) => GzipEnc::with_error(msg),
+        };
+        write::GzEncoder::from_enc(EncW::new(w, fmt, level.level()))
+    }
+
+    /// Consumes this builder, creating a reader encoder in the process.
+    ///
+    /// Reading from the returned [`crate::read::GzEncoder`] gives a gzip
+    /// member with this header holding what `r` gives, compressed at `level`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Read;
+    ///
+    /// use compress::{Compression, GzBuilder, read::GzDecoder};
+    ///
+    /// let mut e = GzBuilder::new()
+    ///     .comment("from a reader")
+    ///     .read(&b"some data"[..], Compression::fast());
+    /// let mut gz = Vec::new();
+    /// e.read_to_end(&mut gz).unwrap();
+    ///
+    /// let mut d = GzDecoder::new(gz.as_slice());
+    /// let mut s = String::new();
+    /// d.read_to_string(&mut s).unwrap();
+    /// assert_eq!(s, "some data");
+    /// assert_eq!(d.header().unwrap().comment(), Some(&b"from a reader"[..]));
+    /// ```
+    pub fn read<R: Read>(self, r: R, level: Compression) -> read::GzEncoder<R> {
+        let fmt = match self.build_header(level.level()) {
+            Ok(hdr) => GzipEnc::new(hdr),
+            Err(msg) => GzipEnc::with_error(msg),
+        };
+        read::GzEncoder::from_enc(EncR::new(r, fmt, level.level()))
+    }
+}

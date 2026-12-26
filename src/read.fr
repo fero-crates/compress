@@ -1,0 +1,666 @@
+//! Types which operate over `std::io::Read` streams, both encoders
+//! and decoders for the various formats.
+//!
+//! Each type wraps a reader and is a reader itself: an encoder gives the
+//! compressed form of what its inner reader gives, a decoder the
+//! decompressed form.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::io::Read;
+//!
+//! use compress::{
+//!     Compression,
+//!     read::{DeflateDecoder, DeflateEncoder},
+//! };
+//!
+//! let text = "a reader in, a reader out; a reader in, a reader out";
+//! let mut compressed = Vec::new();
+//! DeflateEncoder::new(text.as_bytes(), Compression::default())
+//!     .read_to_end(&mut compressed)
+//!     .unwrap();
+//!
+//! let mut s = String::new();
+//! DeflateDecoder::new(compressed.as_slice())
+//!     .read_to_string(&mut s)
+//!     .unwrap();
+//! assert_eq!(s, text);
+//! ```
+
+use std::io::{self, Read};
+
+#[cfg(feature = "gzip")]
+use crate::format::{GzBuilder, GzHeader, GzipDec, GzipEnc};
+#[cfg(feature = "zlib")]
+use crate::format::{ZlibDec, ZlibEnc};
+use crate::{
+    Compression,
+    format::{Dec, EncR, RawDec, RawEnc},
+};
+
+/// A DEFLATE encoder, or compressor.
+///
+/// This structure implements a `std::io::Read` interface: it
+/// takes a stream of uncompressed data from the inner reader and gives
+/// the compressed data (raw DEFLATE, RFC 1951, with no header or
+/// checksum) when read from.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::Read;
+///
+/// use compress::{
+///     Compression,
+///     read::{DeflateDecoder, DeflateEncoder},
+/// };
+///
+/// let mut e = DeflateEncoder::new(&b"Hello World"[..], Compression::fast());
+/// let mut compressed = Vec::new();
+/// e.read_to_end(&mut compressed).unwrap();
+///
+/// let mut out = Vec::new();
+/// DeflateDecoder::new(compressed.as_slice())
+///     .read_to_end(&mut out)
+///     .unwrap();
+/// assert_eq!(out, b"Hello World");
+/// ```
+pub struct DeflateEncoder<R: Read> {
+    e: EncR<R, RawEnc>,
+}
+
+/// A zlib encoder, or compressor.
+///
+/// This structure implements a `std::io::Read` interface: it
+/// takes a stream of uncompressed data from the inner reader and gives a
+/// zlib stream (RFC 1950: a 2-byte header, the DEFLATE data and an
+/// Adler-32 checksum) when read from.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::Read;
+///
+/// use compress::{
+///     Compression,
+///     read::{ZlibDecoder, ZlibEncoder},
+/// };
+///
+/// let mut e = ZlibEncoder::new(&b"Hello World"[..], Compression::default());
+/// let mut z = Vec::new();
+/// e.read_to_end(&mut z).unwrap();
+/// assert_eq!(&z[0..2], b"\x78\x9c"); // the header zlib writes for level 6
+///
+/// let mut s = String::new();
+/// ZlibDecoder::new(z.as_slice())
+///     .read_to_string(&mut s)
+///     .unwrap();
+/// assert_eq!(s, "Hello World");
+/// ```
+#[cfg(feature = "zlib")]
+pub struct ZlibEncoder<R: Read> {
+    e: EncR<R, ZlibEnc>,
+}
+
+/// A gzip encoder, or compressor.
+///
+/// This structure implements a `std::io::Read` interface: it
+/// takes a stream of uncompressed data from the inner reader and gives a
+/// gzip member (RFC 1952) when read from. [`GzEncoder::new`] writes a
+/// default header; use [`crate::GzBuilder::read`] for a custom
+/// one.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::Read;
+///
+/// use compress::{
+///     Compression,
+///     read::{GzDecoder, GzEncoder},
+/// };
+///
+/// let mut e = GzEncoder::new(&b"Hello World"[..], Compression::default());
+/// let mut gz = Vec::new();
+/// e.read_to_end(&mut gz).unwrap();
+/// assert_eq!(&gz[0..2], b"\x1f\x8b");
+///
+/// let mut s = String::new();
+/// GzDecoder::new(gz.as_slice())
+///     .read_to_string(&mut s)
+///     .unwrap();
+/// assert_eq!(s, "Hello World");
+/// ```
+#[cfg(feature = "gzip")]
+pub struct GzEncoder<R: Read> {
+    e: EncR<R, GzipEnc>,
+}
+
+impl<R: Read> DeflateEncoder<R> {
+    /// Creates a new encoder which will read uncompressed data from the
+    /// given stream and emit the compressed stream at `level`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Read;
+    ///
+    /// use compress::{Compression, read::DeflateEncoder};
+    ///
+    /// let mut e = DeflateEncoder::new(&b"abc"[..], Compression::none());
+    /// let mut out = Vec::new();
+    /// e.read_to_end(&mut out).unwrap();
+    /// // Level 0: one final stored block (header, length, ~length), then the data.
+    /// assert_eq!(out, b"\x01\x03\x00\xfc\xffabc");
+    /// ```
+    pub fn new(r: R, level: Compression) -> DeflateEncoder<R> {
+        DeflateEncoder {
+            e: EncR::new(r, RawEnc, level.level()),
+        }
+    }
+
+    /// Acquires a reference to the underlying reader.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use compress::{Compression, read::DeflateEncoder};
+    ///
+    /// let e = DeflateEncoder::new(&b"abc"[..], Compression::default());
+    /// // Nothing has been read yet.
+    /// assert_eq!(e.get_ref().len(), 3);
+    /// ```
+    pub fn get_ref(&self) -> &R {
+        &self.e.inner
+    }
+
+    /// Acquires a mutable reference to the underlying reader.
+    ///
+    /// Note that mutation of the reader may corrupt the compressed
+    /// stream: the data read from it directly is not compressed.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.e.inner
+    }
+
+    /// Consumes this encoder, returning the underlying reader.
+    ///
+    /// The encoder reads its input in chunks of up to 32 KiB, so the
+    /// reader may be positioned past the data compressed so far.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Read;
+    ///
+    /// use compress::{Compression, read::DeflateEncoder};
+    ///
+    /// let mut e = DeflateEncoder::new(&b"abc"[..], Compression::default());
+    /// let mut out = Vec::new();
+    /// e.read_to_end(&mut out).unwrap();
+    /// let rest: &[u8] = e.into_inner();
+    /// assert!(rest.is_empty());
+    /// ```
+    pub fn into_inner(self) -> R {
+        self.e.inner
+    }
+
+    /// Returns the number of bytes that have been read from the inner
+    /// reader (and fed to the compressor) so far.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Read;
+    ///
+    /// use compress::{Compression, read::DeflateEncoder};
+    ///
+    /// let mut e = DeflateEncoder::new(&b"Hello World"[..], Compression::default());
+    /// let mut out = Vec::new();
+    /// e.read_to_end(&mut out).unwrap();
+    /// assert_eq!(e.total_in(), 11);
+    /// assert_eq!(e.total_out(), out.len() as u64);
+    /// ```
+    pub fn total_in(&self) -> u64 {
+        self.e.e.total_in()
+    }
+
+    /// Returns the number of compressed bytes that have been read from
+    /// this encoder so far.
+    ///
+    /// See [`DeflateEncoder::total_in`] for an example.
+    pub fn total_out(&self) -> u64 {
+        self.e.total_out
+    }
+}
+
+#[cfg(feature = "zlib")]
+impl<R: Read> ZlibEncoder<R> {
+    /// Creates a new encoder which will read uncompressed data from the
+    /// given stream and emit a zlib stream compressed at `level`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Read;
+    ///
+    /// use compress::{Compression, read::ZlibEncoder};
+    ///
+    /// let mut e = ZlibEncoder::new(&b"abc"[..], Compression::best());
+    /// let mut z = Vec::new();
+    /// e.read_to_end(&mut z).unwrap();
+    /// assert_eq!(&z[0..2], b"\x78\xda"); // the header for levels 7 to 9
+    /// // The trailer: the Adler-32 checksum of "abc", big-endian.
+    /// assert_eq!(&z[z.len() - 4..], b"\x02\x4d\x01\x27");
+    /// ```
+    pub fn new(r: R, level: Compression) -> ZlibEncoder<R> {
+        ZlibEncoder {
+            e: EncR::new(r, ZlibEnc::new(), level.level()),
+        }
+    }
+
+    /// Acquires a reference to the underlying reader.
+    pub fn get_ref(&self) -> &R {
+        &self.e.inner
+    }
+
+    /// Acquires a mutable reference to the underlying reader.
+    ///
+    /// Note that mutation of the reader may corrupt the compressed
+    /// stream: the data read from it directly is not compressed.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.e.inner
+    }
+
+    /// Consumes this encoder, returning the underlying reader.
+    ///
+    /// The encoder reads its input in chunks of up to 32 KiB, so the
+    /// reader may be positioned past the data compressed so far.
+    pub fn into_inner(self) -> R {
+        self.e.inner
+    }
+
+    /// Returns the number of bytes that have been read from the inner
+    /// reader (and fed to the compressor) so far.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Read;
+    ///
+    /// use compress::{Compression, read::ZlibEncoder};
+    ///
+    /// let mut e = ZlibEncoder::new(&b"Hello World"[..], Compression::default());
+    /// let mut z = Vec::new();
+    /// e.read_to_end(&mut z).unwrap();
+    /// assert_eq!(e.total_in(), 11);
+    /// assert_eq!(e.total_out(), z.len() as u64);
+    /// ```
+    pub fn total_in(&self) -> u64 {
+        self.e.e.total_in()
+    }
+
+    /// Returns the number of compressed bytes (header and trailer
+    /// included) that have been read from this encoder so far.
+    ///
+    /// See [`ZlibEncoder::total_in`] for an example.
+    pub fn total_out(&self) -> u64 {
+        self.e.total_out
+    }
+}
+
+#[cfg(feature = "gzip")]
+impl<R: Read> GzEncoder<R> {
+    pub(crate) fn from_enc(e: EncR<R, GzipEnc>) -> GzEncoder<R> {
+        GzEncoder { e }
+    }
+
+    /// Creates a new encoder which will read uncompressed data from the
+    /// given stream and emit a gzip member compressed at `level`, with a
+    /// default header (no file name, mtime 0, operating system 255).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Read;
+    ///
+    /// use compress::{Compression, read::GzEncoder};
+    ///
+    /// let mut e = GzEncoder::new(&b"abc"[..], Compression::default());
+    /// let mut gz = Vec::new();
+    /// e.read_to_end(&mut gz).unwrap();
+    /// // The trailer: CRC-32 of "abc" (0x352441c2) and the length, little-endian.
+    /// assert_eq!(&gz[gz.len() - 8..], b"\xc2\x41\x24\x35\x03\x00\x00\x00");
+    /// ```
+    pub fn new(r: R, level: Compression) -> GzEncoder<R> {
+        GzBuilder::new().read(r, level)
+    }
+
+    /// Acquires a reference to the underlying reader.
+    pub fn get_ref(&self) -> &R {
+        &self.e.inner
+    }
+
+    /// Acquires a mutable reference to the underlying reader.
+    ///
+    /// Note that mutation of the reader may corrupt the compressed
+    /// stream: the data read from it directly is not compressed.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.e.inner
+    }
+
+    /// Consumes this encoder, returning the underlying reader.
+    ///
+    /// The encoder reads its input in chunks of up to 32 KiB, so the
+    /// reader may be positioned past the data compressed so far.
+    pub fn into_inner(self) -> R {
+        self.e.inner
+    }
+
+    /// Returns the number of uncompressed bytes that have been read from the
+    /// inner reader (and fed to the compressor) so far.
+    pub fn total_in(&self) -> u64 {
+        self.e.e.total_in()
+    }
+
+    /// Returns the number of compressed bytes (header and trailer included)
+    /// that have been read from this encoder so far.
+    pub fn total_out(&self) -> u64 {
+        self.e.total_out
+    }
+}
+
+impl<R: Read> Read for DeflateEncoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.e.read(buf)
+    }
+}
+
+#[cfg(feature = "zlib")]
+impl<R: Read> Read for ZlibEncoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.e.read(buf)
+    }
+}
+
+#[cfg(feature = "gzip")]
+impl<R: Read> Read for GzEncoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.e.read(buf)
+    }
+}
+
+/// A DEFLATE decoder, or decompressor: it reads raw DEFLATE data
+/// (RFC 1951) from a reader and gives the decompressed bytes.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::Read;
+///
+/// use compress::read::DeflateDecoder;
+///
+/// // Python: zlib.compressobj(9, zlib.DEFLATED, -15) on b"Hello, world!"
+/// let raw = b"\xf3\x48\xcd\xc9\xc9\xd7\x51\x28\xcf\x2f\xca\x49\x51\x04\x00";
+/// let mut d = DeflateDecoder::new(raw);
+/// let mut s = String::new();
+/// d.read_to_string(&mut s).unwrap();
+/// assert_eq!(s, "Hello, world!");
+/// assert_eq!(d.total_out(), 13);
+/// ```
+pub struct DeflateDecoder<R: Read> {
+    d: Dec<R, RawDec>,
+}
+
+/// A zlib decoder, or decompressor: it reads a zlib stream (RFC 1950)
+/// from a reader and gives the decompressed bytes, checking the
+/// Adler-32 at the end.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::{Read, Write};
+///
+/// use compress::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+///
+/// let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
+/// e.write_all(b"zlib data").unwrap();
+/// let z = e.finish().unwrap();
+///
+/// let mut d = ZlibDecoder::new(z.as_slice());
+/// let mut out = Vec::new();
+/// d.read_to_end(&mut out).unwrap();
+/// assert_eq!(out, b"zlib data");
+/// ```
+#[cfg(feature = "zlib")]
+pub struct ZlibDecoder<R: Read> {
+    d: Dec<R, ZlibDec>,
+}
+
+/// A gzip decoder, or decompressor: it reads the first member of a
+/// gzip stream (RFC 1952) from a reader and gives its decompressed
+/// bytes, checking the CRC-32 and length at the end.
+///
+/// Data after the first member is not read; use [`MultiGzDecoder`] for
+/// streams of several members (such as concatenated `.gz` files).
+///
+/// # Examples
+///
+/// ```
+/// use std::io::Read;
+///
+/// use compress::read::GzDecoder;
+///
+/// // Python: gzip.compress(b"Hello, world!", 9, mtime=0)
+/// let gz = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xf3\x48\xcd\xc9\xc9\xd7\x51\x28\xcf\x2f\xca\x49\x51\x04\x00\xe6\xc6\xe6\xeb\x0d\x00\x00\x00";
+/// let mut d = GzDecoder::new(gz);
+/// let mut s = String::new();
+/// d.read_to_string(&mut s).unwrap();
+/// assert_eq!(s, "Hello, world!");
+/// assert_eq!(d.header().unwrap().mtime(), 0);
+/// assert_eq!(d.total_out(), 13);
+/// ```
+#[cfg(feature = "gzip")]
+pub struct GzDecoder<R: Read> {
+    d: Dec<R, GzipDec>,
+}
+
+/// A gzip decoder that reads every member of a gzip stream, one after
+/// another, giving their decompressed bytes as one sequence.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::{Read, Write};
+///
+/// use compress::{Compression, read::MultiGzDecoder, write::GzEncoder};
+///
+/// let mut both = Vec::new();
+/// for part in ["Hello, ", "world!"].iter() {
+///     let mut e = GzEncoder::new(Vec::new(), Compression::fast());
+///     e.write_all(part.as_bytes()).unwrap();
+///     both.extend_from_slice(e.finish().unwrap().as_slice());
+/// }
+/// let mut s = String::new();
+/// let mut d = MultiGzDecoder::new(both.as_slice());
+/// d.read_to_string(&mut s).unwrap();
+/// assert_eq!(s, "Hello, world!");
+/// assert_eq!(d.total_out(), 13);
+/// ```
+#[cfg(feature = "gzip")]
+pub struct MultiGzDecoder<R: Read> {
+    d: Dec<R, GzipDec>,
+}
+
+impl<R: Read> DeflateDecoder<R> {
+    /// Creates a decoder that reads raw DEFLATE data from `r`.
+    pub fn new(r: R) -> DeflateDecoder<R> {
+        DeflateDecoder {
+            d: Dec::new(r, RawDec),
+        }
+    }
+
+    /// Returns a reference to the underlying reader.
+    pub fn get_ref(&self) -> &R {
+        &self.d.inf.src.inner
+    }
+
+    /// Returns a mutable reference to the underlying reader.
+    ///
+    /// Reading from it directly may corrupt the decompressed stream.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.d.inf.src.inner
+    }
+
+    /// Consumes this decoder, returning the underlying reader.
+    pub fn into_inner(self) -> R {
+        self.d.inf.src.inner
+    }
+
+    /// Returns the number of decompressed bytes given so far.
+    pub fn total_out(&self) -> u64 {
+        self.d.total_out
+    }
+}
+
+#[cfg(feature = "zlib")]
+impl<R: Read> ZlibDecoder<R> {
+    /// Creates a decoder that reads a zlib stream from `r`.
+    pub fn new(r: R) -> ZlibDecoder<R> {
+        ZlibDecoder {
+            d: Dec::new(r, ZlibDec::new()),
+        }
+    }
+
+    /// Returns a reference to the underlying reader.
+    pub fn get_ref(&self) -> &R {
+        &self.d.inf.src.inner
+    }
+
+    /// Returns a mutable reference to the underlying reader.
+    ///
+    /// Reading from it directly may corrupt the decompressed stream.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.d.inf.src.inner
+    }
+
+    /// Consumes this decoder, returning the underlying reader.
+    pub fn into_inner(self) -> R {
+        self.d.inf.src.inner
+    }
+
+    /// Returns the number of decompressed bytes given so far.
+    pub fn total_out(&self) -> u64 {
+        self.d.total_out
+    }
+}
+
+#[cfg(feature = "gzip")]
+impl<R: Read> GzDecoder<R> {
+    /// Creates a decoder that reads the first gzip member from `r`.
+    pub fn new(r: R) -> GzDecoder<R> {
+        GzDecoder {
+            d: Dec::new(r, GzipDec::new(false)),
+        }
+    }
+
+    /// Returns the member's header, once it has been read (after the
+    /// first read), or `None` before that or if it was not valid.
+    pub fn header(&self) -> Option<&GzHeader> {
+        match &self.d.fmt.header {
+            Some(h) => Some(h),
+            None => None,
+        }
+    }
+
+    /// Returns a reference to the underlying reader.
+    pub fn get_ref(&self) -> &R {
+        &self.d.inf.src.inner
+    }
+
+    /// Returns a mutable reference to the underlying reader.
+    ///
+    /// Reading from it directly may corrupt the decompressed stream.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.d.inf.src.inner
+    }
+
+    /// Consumes this decoder, returning the underlying reader.
+    pub fn into_inner(self) -> R {
+        self.d.inf.src.inner
+    }
+
+    /// Returns the number of decompressed bytes given so far.
+    pub fn total_out(&self) -> u64 {
+        self.d.total_out
+    }
+}
+
+#[cfg(feature = "gzip")]
+impl<R: Read> MultiGzDecoder<R> {
+    /// Creates a decoder that reads every gzip member from `r`.
+    pub fn new(r: R) -> MultiGzDecoder<R> {
+        MultiGzDecoder {
+            d: Dec::new(r, GzipDec::new(true)),
+        }
+    }
+
+    /// Returns the header of the member being read, once it has been read
+    /// (after the first read).
+    pub fn header(&self) -> Option<&GzHeader> {
+        match &self.d.fmt.header {
+            Some(h) => Some(h),
+            None => None,
+        }
+    }
+
+    /// Returns a reference to the underlying reader.
+    pub fn get_ref(&self) -> &R {
+        &self.d.inf.src.inner
+    }
+
+    /// Returns a mutable reference to the underlying reader.
+    ///
+    /// Reading from it directly may corrupt the decompressed stream.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.d.inf.src.inner
+    }
+
+    /// Consumes this decoder, returning the underlying reader.
+    pub fn into_inner(self) -> R {
+        self.d.inf.src.inner
+    }
+
+    /// Returns the number of decompressed bytes given so far across all
+    /// members.
+    pub fn total_out(&self) -> u64 {
+        self.d.total_out
+    }
+}
+
+impl<R: Read> Read for DeflateDecoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.d.read(buf)
+    }
+}
+
+#[cfg(feature = "zlib")]
+impl<R: Read> Read for ZlibDecoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.d.read(buf)
+    }
+}
+
+#[cfg(feature = "gzip")]
+impl<R: Read> Read for GzDecoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.d.read(buf)
+    }
+}
+
+#[cfg(feature = "gzip")]
+impl<R: Read> Read for MultiGzDecoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.d.read(buf)
+    }
+}

@@ -162,10 +162,10 @@ impl<R: Read> Bits<R> {
             return Ok(self.nbits);
         }
         while self.nbits <= 32 && self.pos + 4 <= self.len && self.nbits < n {
-            unsafe {
-                self.bitbuf |=
-                    (*(self.buf.as_ptr().add(self.pos) as *const u32) as u64) << self.nbits;
-            }
+            let w = u32::from_le_bytes(unsafe {
+                std::ptr::read_unaligned(self.buf.as_ptr().add(self.pos) as *const [u8; 4])
+            });
+            self.bitbuf |= (w as u64) << self.nbits;
             self.pos += 4;
             self.nbits += 32;
         }
@@ -326,6 +326,7 @@ pub(crate) struct Inflater<R: Read> {
     pub(crate) src: Bits<R>,
     window: Vec<u8>,
     wpos: usize,
+    wlen: usize,
     state: u8,
     last: bool,
     stored_left: u32,
@@ -344,6 +345,7 @@ impl<R: Read> Inflater<R> {
             src,
             window,
             wpos: 0,
+            wlen: 0,
             state: HEADER,
             last: false,
             stored_left: 0,
@@ -363,6 +365,7 @@ impl<R: Read> Inflater<R> {
         self.state = HEADER;
         self.last = false;
         self.wpos = 0;
+        self.wlen = 0;
         self.copy_len = 0;
     }
 
@@ -372,6 +375,9 @@ impl<R: Read> Inflater<R> {
         *n += 1;
         self.window[self.wpos] = b;
         self.wpos = (self.wpos + 1) & WINDOW_MASK;
+        if self.wlen < WINDOW {
+            self.wlen += 1;
+        }
     }
 
     // Tight register-resident fast loop for CODES state while ample input &
@@ -401,13 +407,16 @@ impl<R: Read> Inflater<R> {
         let mut bitbuf = self.src.bitbuf;
         let mut nbits = self.src.nbits;
         let mut wpos = self.wpos;
+        let mut wlen = self.wlen;
 
         unsafe {
             while n < out_limit && pos <= in_limit {
                 // Refill 32 clean bits in one unaligned load (guaranteed zero
                 // high bits).
                 if nbits < 32 {
-                    bitbuf |= (*(bp.add(pos) as *const u32) as u64) << nbits;
+                    let w =
+                        u32::from_le_bytes(std::ptr::read_unaligned(bp.add(pos) as *const [u8; 4]));
+                    bitbuf |= (w as u64) << nbits;
                     pos += 4;
                     nbits += 32;
                 }
@@ -424,6 +433,9 @@ impl<R: Read> Inflater<R> {
                     *winp.add(wpos) = sym as u8;
                     n += 1;
                     wpos = (wpos + 1) & WINDOW_MASK;
+                    if wlen < WINDOW {
+                        wlen += 1;
+                    }
                     continue;
                 }
                 if sym == 256 {
@@ -446,7 +458,9 @@ impl<R: Read> Inflater<R> {
                 tn -= le;
                 let pos_before = pos;
                 if tn < 24 {
-                    tb |= (*(bp.add(pos) as *const u32) as u64) << tn;
+                    let w =
+                        u32::from_le_bytes(std::ptr::read_unaligned(bp.add(pos) as *const [u8; 4]));
+                    tb |= (w as u64) << tn;
                     pos += 4;
                     tn += 32;
                 }
@@ -465,18 +479,30 @@ impl<R: Read> Inflater<R> {
                 tb >>= dl;
                 tn -= dl;
                 let dist = DIST_BASE[ds] as usize + (tb & ((1u64 << dex) - 1)) as usize;
+                if dist == 0 || dist > wlen {
+                    pos = pos_before;
+                    break;
+                }
                 tb >>= dex;
                 tn -= dex;
                 bitbuf = tb;
                 nbits = tn;
                 wpos = copy_match(winp, wpos, outp, n, dist, len);
                 n += len;
+                if wlen < WINDOW {
+                    wlen = if wlen + len > WINDOW {
+                        WINDOW
+                    } else {
+                        wlen + len
+                    };
+                }
             }
         }
         self.src.pos = pos;
         self.src.bitbuf = bitbuf;
         self.src.nbits = nbits;
         self.wpos = wpos;
+        self.wlen = wlen;
         n
     }
 
@@ -501,6 +527,9 @@ impl<R: Read> Inflater<R> {
                         self.copy_dist,
                         k,
                     );
+                }
+                if self.wlen < WINDOW {
+                    self.wlen = std::cmp::min(WINDOW, self.wlen + k);
                 }
                 n += k;
                 self.copy_len -= k as u32;
@@ -568,6 +597,9 @@ impl<R: Read> Inflater<R> {
                         }
                         let dist =
                             DIST_BASE[ds] as usize + self.src.bits(DIST_EXTRA[ds] as u32)? as usize;
+                        if dist == 0 || dist > self.wlen {
+                            return Err(corrupt("invalid back-reference distance"));
+                        }
                         self.copy_len = len;
                         self.copy_dist = dist;
                     }
